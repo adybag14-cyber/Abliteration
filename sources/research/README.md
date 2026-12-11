@@ -2,7 +2,7 @@
 
 Pinned PDFs, text extracts, and GitHub README snapshots for handbook citations.
 
-**Latest index** [November catalogue](catalog-2026-11.json), [annotated research map](../../docs/research-november-2026.md), and [Heretic release provenance](tooling-2026-11.json). The combined catalogue contains 80 versioned primary records. The August, September and October editions appear below.
+**Latest index** [December catalogue](catalog-2026-12.json), [annotated research map](../../docs/research-december-2026.md), and [release/code provenance](tooling-2026-12.json). The combined catalogue contains 94 distinct primary records. The [November catalogue](catalog-2026-11.json) and all earlier editions remain preserved.
 
 **Refresh:** `npm run fetch:research-papers`
 
@@ -66,3 +66,7 @@ Listed in `scripts/fetch-docs.mjs`. Offline files `sources/fetched/grimjim-proje
 ## October 2026 evidence
 
 [Eight-paper catalog](catalog-2026-10.json) · [Huihui revision/card snapshot](huihui-2026-10.json) · [Tooling provenance](tooling-2026-10.json) · [Search coverage and exclusions](discovery-2026-10.json). The combined observatory has 72 papers. Model-card records are separate from the paper count.
+
+## December 2026 evidence
+
+[Fourteen-paper catalogue](catalog-2026-12.json) · [Annotated update](../../docs/research-december-2026.md) · [Review seeds](../../data/research-refresh-2026-12-seeds.json) · [Tagged releases, source snapshots and revision note](tooling-2026-12.json). Verified through 11 December; author-reported findings and abstract-only reviews are labeled. Research source availability does not imply local reproduction.

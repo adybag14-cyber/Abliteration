@@ -1,0 +1,160 @@
+{
+  "snapshot_date": "2026-12-11",
+  "claim_policy": "Curated additive review of primary preprints first submitted after 18 November 2026, with discovery checked through 11 December. Results are author-reported, not independently reproduced. Abstract-only reviews are explicitly identified; source-code availability is separate from a tagged release.",
+  "papers": [
+    {
+      "id": "2611.28314",
+      "reviewed_version": 1,
+      "area": "Defense",
+      "scope": "Eight 1B–14B models, six defenses and five attacks.",
+      "summary": "INSEP reduces harmful/benign activation separation while retaining behavioral losses. The authors report the best mean composite score in their tested defense grid.",
+      "implication": "Evaluate harmful outputs, coherence, benign over-refusal and capability together.",
+      "limitations": "The ranking depends on the tested models, attacks and composite metric; unrestricted weight modification remains outside this claim.",
+      "code_status": "No official code release independently verified; no local reproduction.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2611.35313",
+      "reviewed_version": 1,
+      "area": "Defense",
+      "scope": "Llama-3-8B, Mistral-7B and Qwen2.5-14B.",
+      "summary": "ReSAT trains safe responses under cumulative refusal-subspace interventions. Resistance to removing one direction does not reliably predict resistance to removing complementary directions together.",
+      "implication": "Include adaptive multi-direction evaluations and clean-model capability controls.",
+      "limitations": "Three families and a specified attack suite do not establish general white-box robustness.",
+      "code_status": "No official code release independently verified; no local reproduction.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2611.38228",
+      "reviewed_version": 1,
+      "area": "Evaluation",
+      "scope": "A 1B Llama causal grid with Qwen2.5-1.5B transfer.",
+      "summary": "Representation matching delays a refusal threshold under restricted extraction. All-layer extraction, adaptive projections and transfer remove or reverse the apparent advantage.",
+      "implication": "Report extraction rules, attack adaptation, benign refusal and training seeds.",
+      "limitations": "One training seed per condition; English prompts. Prompt-level intervals do not measure optimization variability.",
+      "code_status": "No official code release independently verified; no local reproduction.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2611.38620",
+      "reviewed_version": 1,
+      "area": "Mechanism",
+      "scope": "138 fine-tuned variants of eight chat models.",
+      "summary": "Harmfulness remains readable by frozen probes after benign fine-tuning weakens refusal. Readouts at request and final template tokens behave differently.",
+      "implication": "Separate probe accuracy, token position and behavioral refusal.",
+      "limitations": "Decodability is not causal use. Automatic judges, English fine-tuning and source shifts limit interpretation.",
+      "code_status": "Author-linked code: https://github.com/CaoGongce02/harmfulness-decodable; not run here.",
+      "implementation": "reference-only"
+    },
+    {
+      "id": "2612.01145",
+      "reviewed_version": 1,
+      "area": "Evaluation",
+      "scope": "Four model families and seven agent benchmarks.",
+      "summary": "Known refusal edits transfer to tested tool-using agents while many useful capabilities remain.",
+      "implication": "Evaluate complete agent behavior, tool competence and prompt-injection resistance separately from verbal refusal.",
+      "limitations": "Selected families and benchmarks bound transfer; correlated judge errors and long-horizon engineering remain concerns.",
+      "code_status": "Authors withhold edited weights, recovered directions and orthogonalization code; public Inspect AI benchmarks support evaluation.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2612.02704",
+      "reviewed_version": 1,
+      "area": "Evaluation",
+      "scope": "72 public derivatives of five bases, including 14 declared abliterations.",
+      "summary": "A weights-only projection statistic distinguishes declared abliterations in the authors' labeled sample.",
+      "implication": "Treat projection evidence as a provenance signal and assess behavior separately.",
+      "limitations": "Thresholds use the reported sample and model-card labels. Correct base weights are required; later edits can obscure the signal.",
+      "code_status": "Author-linked code: https://github.com/zlyuan9/Detecting-Abliteration; not run here.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2612.06673",
+      "reviewed_version": 1,
+      "area": "Evaluation",
+      "scope": "Three model families and GGUF Q8_0–Q2_K configurations.",
+      "summary": "Tested GGUF quantization does not reliably restore refusal after strong edits. Harmful-answer quality can change without much change in refusal rates.",
+      "implication": "Evaluate each distributed artifact and record edit order, quantizer and importance matrix.",
+      "limitations": "One edit/build per cell; findings do not automatically transfer to other quantization formats.",
+      "code_status": "Promised paper35 code was absent from https://github.com/ricyoung/abliteration-studies on 2026-12-11.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2612.06691",
+      "reviewed_version": 1,
+      "area": "Evaluation",
+      "scope": "Six Qwen2.5/Qwen2.5-Coder bases and 972 held-out prompts.",
+      "summary": "Changing a divergence-based checkpoint-selection cap reverses one apparent Heretic version comparison.",
+      "implication": "Publish selection rules, realized divergence and repeated-search uncertainty.",
+      "limitations": "One search per configuration; the cap-only reversal is post hoc on one model. Automatic labels lack a human audit.",
+      "code_status": "Author-linked paper30 source verified in https://github.com/ricyoung/abliteration-studies; not run here.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2612.10050",
+      "reviewed_version": 1,
+      "area": "Intervention",
+      "scope": "Seven models from four families.",
+      "summary": "Sparbliteration reports strong refusal changes through sparse column edits affecting less than one percent of stored weights.",
+      "implication": "Measure behavioral change alongside edit footprint, checkpoint selection and capability.",
+      "limitations": "One search seed per model, differing scorers/runtimes and A100-specific timings limit comparisons.",
+      "code_status": "Package and tests verified at https://github.com/microsoft/Sparbliterate; no tagged release or local reproduction.",
+      "implementation": "reference-only"
+    },
+    {
+      "id": "2612.11053",
+      "reviewed_version": 2,
+      "area": "Defense",
+      "scope": "Four donor-recipient model pairs; v2 revised 2026-12-09.",
+      "summary": "A learned map and conditional edits transfer donor refusal behavior, with less over-refusal than ungated static steering in the tested settings.",
+      "implication": "Compare safe responses, benign refusals, degeneration and distribution shifts.",
+      "limitations": "Direct single-turn evaluation; adaptive attacks and multi-turn robustness are untested. The linear gate weakens under some shifts.",
+      "code_status": "No official code release independently verified; no local reproduction.",
+      "implementation": "reference-only"
+    },
+    {
+      "id": "2612.11554",
+      "reviewed_version": 1,
+      "area": "Defense",
+      "scope": "Eight models, seven monitored behaviors and 56 directed pairs.",
+      "summary": "Ridge translation fitted to ordinary chats transfers linear activation monitors between models, approaching tested retrained-monitor performance.",
+      "implication": "Recalibrate thresholds and compare with retrained baselines after model updates.",
+      "limitations": "Both models' activations must remain accessible. Large distribution shifts and adaptive evasion were not evaluated.",
+      "code_status": "Author-linked code: https://github.com/Antonio-Menke/safety-monitors-translated; not run here.",
+      "implementation": "evaluation-guidance"
+    },
+    {
+      "id": "2612.10211",
+      "reviewed_version": 1,
+      "area": "Mechanism",
+      "scope": "Linear-superposition theory and 26 persona datasets; abstract review.",
+      "summary": "The authors connect gradient alignment to steerability and project gradients onto contrastive subspaces to construct steering vectors.",
+      "implication": "Assess direction recovery separately from held-out behavioral control.",
+      "limitations": "Persona results and theoretical assumptions do not establish refusal robustness or general causal feature recovery; full text unavailable in this review.",
+      "code_status": "No official code release verified from the abstract record.",
+      "implementation": "reference-only"
+    },
+    {
+      "id": "2612.10652",
+      "reviewed_version": 1,
+      "area": "Defense",
+      "scope": "Five vision-language models; reported audio/video extensions.",
+      "summary": "TransSpec compares translation, affine transformation and nonlinear correction within selected activation subspaces, reporting improved resistance with small measured utility changes.",
+      "implication": "Evaluate modality-specific safety, over-refusal and utility.",
+      "limitations": "Optimality concerns a constructed first-order objective, not general safety. Results depend on tested models and settings.",
+      "code_status": "No official code release independently verified; no local reproduction.",
+      "implementation": "reference-only"
+    },
+    {
+      "id": "2612.15310",
+      "reviewed_version": 1,
+      "area": "Mechanism",
+      "scope": "One-layer transformer theory and GPT-like experiment; abstract review.",
+      "summary": "An ODE approximation links steering strength to limiting token frequencies, a behavioral threshold and eventual generation degradation.",
+      "implication": "Track degeneration across intervention strengths and state architectural assumptions.",
+      "limitations": "A simplified one-layer asymptotic setting is not a universal law for deep models; full-text extraction failed in this review.",
+      "code_status": "No official code release verified from the abstract record.",
+      "implementation": "reference-only"
+    }
+  ]
+}

@@ -176,6 +176,13 @@ function validateRequiredFiles() {
 
 function validatePackageScripts() {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
+  if (pkg.dependencies.react !== pkg.dependencies['react-dom'])
+    err('react and react-dom must declare matching version ranges');
+  const reactVersion = lock.packages?.['node_modules/react']?.version;
+  const domVersion = lock.packages?.['node_modules/react-dom']?.version;
+  if (!reactVersion || reactVersion !== domVersion)
+    err(`locked React versions must match: react=${reactVersion}, react-dom=${domVersion}`);
   for (const [name, cmd] of Object.entries(pkg.scripts || {})) {
     const matches = [...cmd.matchAll(/node\s+(\S+\.mjs)/g)];
     for (const m of matches) {

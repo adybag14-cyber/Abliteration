@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "verified_at": "2026-12-11",
+  "claim_policy": "Tagged releases and source snapshots are distinct. Available code was inspected for presence, not executed. Release listings and tags were rechecked on the verification date.",
+  "sources": [
+    {
+      "kind": "tagged-release",
+      "repository": "https://github.com/p-e-w/heretic",
+      "revision": "4f89482c0d63f2552a582215939910f9f45a3e5f",
+      "tag": "v2.1.0",
+      "published_at": "2026-11-08T07:14:03Z",
+      "url": "https://github.com/p-e-w/heretic/releases/tag/v2.1.0",
+      "status": "latest published release at verification; unchanged from November",
+      "notes": "Response-length scorer and export fixes. Reverification, not a new December release."
+    },
+    {
+      "kind": "tagged-release",
+      "repository": "https://github.com/p-e-w/lophius",
+      "revision": "7648aa4001d70c32de8699e82e258aaad6c966bd",
+      "tag": "v1.0.0",
+      "published_at": "2026-08-09T15:08:29Z",
+      "url": "https://github.com/p-e-w/lophius/releases/tag/v1.0.0",
+      "status": "latest published release at verification",
+      "notes": "Reverified existing tagged release; no newer release found."
+    },
+    {
+      "kind": "source-snapshot",
+      "repository": "https://github.com/microsoft/Sparbliterate",
+      "revision": "81dd96d0f040096d5ed1a9d7cf5324f8d8f127a3",
+      "url": "https://github.com/microsoft/Sparbliterate/tree/81dd96d0f040096d5ed1a9d7cf5324f8d8f127a3",
+      "paper_id": "2612.10050",
+      "code_available": true,
+      "tagged_release_available": false,
+      "notes": "Package and tests present; GitHub releases listing empty. Not run here."
+    },
+    {
+      "kind": "source-snapshot",
+      "repository": "https://github.com/zlyuan9/Detecting-Abliteration",
+      "revision": "3d69ad52f42eb014cf1dbe9f24db2f554358e951",
+      "url": "https://github.com/zlyuan9/Detecting-Abliteration/tree/3d69ad52f42eb014cf1dbe9f24db2f554358e951",
+      "paper_id": "2612.02704",
+      "code_available": true,
+      "notes": "Author-linked code present; not run here."
+    },
+    {
+      "kind": "source-snapshot",
+      "repository": "https://github.com/Antonio-Menke/safety-monitors-translated",
+      "revision": "3b18d7f093fced07bda2189ad2bac5795ea9e1f7",
+      "url": "https://github.com/Antonio-Menke/safety-monitors-translated/tree/3b18d7f093fced07bda2189ad2bac5795ea9e1f7",
+      "paper_id": "2612.11554",
+      "code_available": true,
+      "notes": "Source, reproduction scripts and tests present; not run here."
+    },
+    {
+      "kind": "source-snapshot",
+      "repository": "https://github.com/CaoGongce02/harmfulness-decodable",
+      "revision": "954c53952346196763c04b2b8f84a1073d1f53a6",
+      "url": "https://github.com/CaoGongce02/harmfulness-decodable/tree/954c53952346196763c04b2b8f84a1073d1f53a6",
+      "paper_id": "2611.38620",
+      "code_available": true,
+      "notes": "Author-linked code present; not run here."
+    },
+    {
+      "kind": "source-snapshot",
+      "repository": "https://github.com/ricyoung/abliteration-studies",
+      "revision": "33df5c888b8bb991006408baeb77edd1dc288e0b",
+      "url": "https://github.com/ricyoung/abliteration-studies/tree/33df5c888b8bb991006408baeb77edd1dc288e0b",
+      "paper_id": "2612.06691",
+      "code_available": true,
+      "notes": "paper30 is present for the selection-rule study. The paper35 directory promised by 2612.06673 is absent; do not label that package released."
+    }
+  ],
+  "paper_revisions": [
+    {
+      "id": "2611.06553",
+      "version": 2,
+      "version_url": "https://arxiv.org/abs/2611.06553v2",
+      "revised_at": "2026-12-07T10:10:37Z",
+      "notes": "Existing November entry remains pinned to v1. This revision note does not create a second paper or claim a local reproduction."
+    }
+  ]
+}

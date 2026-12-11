@@ -73,3 +73,7 @@ and bind outputs with [experiment provenance](../docs/experiment-provenance.md).
 ## Adaptive interventions (October 2026)
 
 [Adaptive interventions and ARA](adaptive-interventions-2026.md) compares fixed projections, kernelized steering, context-conditioned adapters, selective representation edits, and module-I/O optimization. [Huihui evidence](../docs/tools/huihui-ai.md) records per-checkpoint claims without assigning every publisher model one algorithm.
+
+## Research evaluation update (December 2026)
+
+The [December research map](../docs/research-december-2026.md) adds evidence on adaptive defense evaluation, checkpoint-selection rules, sparse-edit provenance, quantized artifacts and transferred monitors. These records provide evaluation guidance and reference methods; they do not add new runnable operators.
