@@ -188,6 +188,8 @@ Optional: [instructions/quickstart.md](instructions/quickstart.md) — test with
 
 ### Run the interactive guide locally
 
+Use Node.js 22.22.2+ on the 22.x line, 24.15.0+ on the 24.x line, or 26+; these are the supported runtimes for the handbook toolchain.
+
 ```bash
 npm install
 npm run dev          # local Vite development server
