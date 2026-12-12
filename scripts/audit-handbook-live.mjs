@@ -20,6 +20,7 @@ const report = {
   url: base,
   expected,
   ok: false,
+  assets: [],
   pages: [],
   browsers: [],
   errors: [],
@@ -58,6 +59,36 @@ try {
       expected,
       "Pages has not deployed the expected commit",
     );
+  const securityPath = ".well-known/security.txt";
+  const securityEntries = deployment.files.filter(
+    (file) => file.path === securityPath,
+  );
+  assert.equal(
+    securityEntries.length,
+    1,
+    `${securityPath}: expected exactly one deployment manifest entry`,
+  );
+  const securityEntry = securityEntries[0];
+  const securityBytes = await fetchFile(securityPath);
+  assert.equal(
+    securityBytes.byteLength,
+    securityEntry.bytes,
+    `${securityPath}: deployed byte length differs from the commit-bound artifact`,
+  );
+  const securityHash = createHash("sha256")
+    .update(securityBytes)
+    .digest("hex");
+  assert.equal(
+    securityHash,
+    securityEntry.sha256,
+    `${securityPath}: deployed bytes differ from the commit-bound artifact`,
+  );
+  report.assets.push({
+    path: securityPath,
+    status: 200,
+    bytes: securityBytes.byteLength,
+    sha256: securityHash,
+  });
   assert(
     manifest.chapters >= 138 && manifest.pages.length === manifest.chapters + 1,
     "incomplete chapter inventory",
@@ -206,6 +237,6 @@ try {
 }
 if (report.ok)
   console.log(
-    `Handbook live audit passed: ${report.pages.length} file hashes and both responsive readers match ${expected || "the deployment manifest"}.`,
+    `Handbook live audit passed: ${report.pages.length} chapter hashes, ${report.assets.length} required asset, and both responsive readers match ${expected || "the deployment manifest"}.`,
   );
 else console.error(report.errors.join("\n"));
