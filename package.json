@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Interactive beginner guide and living technical handbook for LLM abliteration",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "node scripts/prepare-handbook.mjs && vite",
     "handbook:prepare": "node scripts/prepare-handbook.mjs",
