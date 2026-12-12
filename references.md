@@ -246,3 +246,7 @@ See the [14-paper annotated update](docs/research-september-2026.md), [versioned
 [Annotated eight-paper map](docs/research-october-2026.md) · [versioned catalog](sources/research/catalog-2026-10.json) · [adaptive interventions and ARA](methods/adaptive-interventions-2026.md) · [huihui-ai guide](docs/tools/huihui-ai.md) · [pinned model cards](sources/research/huihui-2026-10.json) · [tooling status](sources/research/tooling-2026-10.json).
 
 The 2026-10-05 check distinguishes Heretic 1.4.0 stable from inspected development source, and publisher claims from independently measured results.
+
+## December 2026 additive review
+
+The [December research map](docs/research-december-2026.md) adds 14 primary records to the preserved catalogue, giving 94 distinct papers. [Machine catalogue](sources/research/catalog-2026-12.json) · [Reviewed versions and seeds](data/research-refresh-2026-12-seeds.json) · [Release and code provenance](sources/research/tooling-2026-12.json). The update is verified through 11 December and distinguishes preprints, abstract-level reviews, available source code, tagged releases and unperformed local reproduction.

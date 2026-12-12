@@ -41,10 +41,11 @@ jobs:
         run: npm run ralph:regress
 
       - name: Run desktop and mobile browser verification
+        id: browser-tests
         run: npm run test:e2e
 
       - name: Upload Playwright evidence
-        if: always()
+        if: ${{ always() && steps.browser-tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
           name: playwright-guide-evidence

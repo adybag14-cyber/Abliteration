@@ -21,6 +21,7 @@ def main():
         ("2026-09", "2026-09-22", 14, "research-september-2026.md"),
         ("2026-10", "2026-10-05", 8, "research-october-2026.md"),
         ("2026-11", "2026-11-18", 8, "research-november-2026.md"),
+        ("2026-12", "2026-12-11", 14, "research-december-2026.md"),
     ]
     for edition, snapshot, expected_count, document_name in editions:
         new = json.loads((ROOT / f"sources/research/catalog-{edition}.json").read_text(encoding="utf-8"))
@@ -42,10 +43,42 @@ def main():
             assert paper["retrieved_at"] == snapshot
             assert paper["id"] in document
             assert paper["implementation"] in {"reference-only", "evaluation-guidance"}
-            if edition in {"2026-10", "2026-11"}:
+            if edition in {"2026-10", "2026-11", "2026-12"}:
                 assert paper["limitations"] and paper["code_status"]
+            if edition == "2026-12":
+                assert "2026-11-18" < paper["published"] <= snapshot
+                assert paper["version"] == paper["reviewed_version"]
             if edition == "2026-11":
                 assert paper["published"].startswith("2026-11-")
+
+    december = json.loads((ROOT / "sources/research/catalog-2026-12.json").read_text(encoding="utf-8"))
+    seeds = json.loads((ROOT / "data/research-refresh-2026-12-seeds.json").read_text(encoding="utf-8"))
+    assert seeds["snapshot_date"] == december["snapshot_date"]
+    seed_by_id = {paper["id"]: paper for paper in seeds["papers"]}
+    assert len(seed_by_id) == len(seeds["papers"]) == december["count"]
+    for paper in december["papers"]:
+        for key, value in seed_by_id[paper["id"]].items():
+            assert paper[key] == value, f"curated metadata drift for {paper['id']}: {key}"
+    december_tooling = json.loads((ROOT / "sources/research/tooling-2026-12.json").read_text(encoding="utf-8"))
+    assert december_tooling["verified_at"] == "2026-12-11"
+    assert len(december_tooling["sources"]) == 7
+    repositories = set()
+    for source in december_tooling["sources"]:
+        assert source["repository"] not in repositories
+        repositories.add(source["repository"])
+        assert re.fullmatch(r"[0-9a-f]{40}", source["revision"])
+        assert source["kind"] in {"tagged-release", "source-snapshot"}
+        if source["kind"] == "tagged-release":
+            assert source["url"] == source["repository"] + "/releases/tag/" + source["tag"]
+            assert source["published_at"][:10] <= december_tooling["verified_at"]
+        else:
+            assert source["url"] == source["repository"] + "/tree/" + source["revision"]
+            assert source["paper_id"] in ids and source["code_available"] is True
+    for revision in december_tooling["paper_revisions"]:
+        assert revision["id"] in ids and revision["id"] not in seed_by_id
+        assert revision["version"] > 1
+        assert revision["version_url"] == f"https://arxiv.org/abs/{revision['id']}v{revision['version']}"
+        assert revision["revised_at"][:10] <= december_tooling["verified_at"]
 
     november_tooling = json.loads((ROOT / "sources/research/tooling-2026-11.json").read_text(encoding="utf-8"))
     assert november_tooling["verified_at"] == "2026-11-18"
@@ -114,7 +147,7 @@ def main():
                 assert result["edit"]["changed_tensors"] <= result["edit"]["selected_tensors"]
     print(json.dumps({
         "ok": True, "preserved_papers": old["count"], "added_papers": len(ids) - old["count"],
-        "october_papers": 8, "november_papers": 8, "huihui_cards": 8,
+        "october_papers": 8, "november_papers": 8, "december_papers": 14, "huihui_cards": 8,
         "total_papers": len(ids), "layout_tensors": layout["total_tensors"],
     }))
 

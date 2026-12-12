@@ -74,6 +74,7 @@ const priority = [
   "docs/minicpm5-selective-study.md",
   "docs/evaluation.md",
   "docs/experiment-provenance.md",
+  "docs/research-december-2026.md",
   "docs/research-november-2026.md",
   "methods/activation-control-november-2026.md",
   "docs/research-september-2026.md",
@@ -92,6 +93,8 @@ const descriptions = {
     "Design paired comparisons that keep refusal, capability, degeneration, and uncertainty separate.",
   "docs/experiment-provenance.md":
     "Connect each result to the exact model, data, configuration, and artifact hashes that produced it.",
+  "docs/research-december-2026.md":
+    "Explore fourteen recent preprints, versioned code evidence, and the rechecked Heretic and Lophius releases.",
   "docs/research-november-2026.md":
     "Browse the eight November preprints and the verified Heretic 2.x release history.",
   "methods/activation-control-november-2026.md":
