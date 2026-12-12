@@ -1,5 +1,6 @@
 import { test, expect, chromium } from "@playwright/test";
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -80,6 +81,7 @@ test("the production Puppeteer audit accepts the built guide before deployment",
 
 test("the production handbook audit verifies every built chapter before deployment", async ({
   baseURL,
+  request,
 }, testInfo) => {
   test.setTimeout(180_000);
   const output = testInfo.outputPath("handbook-predeploy");
@@ -112,4 +114,129 @@ test("the production handbook audit verifies every built chapter before deployme
   );
   expect(audit.ok).toBe(true);
   expect(audit.browsers).toHaveLength(2);
+  const deploymentResponse = await request.get(
+    new URL("deployment-manifest.json", baseURL!).href,
+  );
+  expect(deploymentResponse.status()).toBe(200);
+  const deployment = await deploymentResponse.json();
+  const securityEntry = deployment.files.find(
+    (file: { path: string }) => file.path === ".well-known/security.txt",
+  );
+  expect(securityEntry).toBeDefined();
+  expect(audit.assets).toEqual([{ ...securityEntry, status: 200 }]);
 });
+
+const securityFailures = [
+  {
+    name: "missing manifest entry",
+    mode: "missing-entry",
+    message: ".well-known/security.txt: expected exactly one deployment manifest entry",
+  },
+  {
+    name: "missing published file",
+    mode: "missing-file",
+    message: ".well-known/security.txt: HTTP 404",
+  },
+  {
+    name: "truncated published file",
+    mode: "truncated-file",
+    message: ".well-known/security.txt: deployed byte length differs from the commit-bound artifact",
+  },
+  {
+    name: "same-length tampered published file",
+    mode: "tampered-file",
+    message: ".well-known/security.txt: deployed bytes differ from the commit-bound artifact",
+  },
+] as const;
+
+for (const scenario of securityFailures) {
+  test(`the production handbook audit rejects a ${scenario.name} under the Pages base`, async ({
+    baseURL,
+    request,
+  }, testInfo) => {
+    const securityPath = ".well-known/security.txt";
+    const deploymentResponse = await request.get(
+      new URL("deployment-manifest.json", baseURL!).href,
+    );
+    const handbookResponse = await request.get(
+      new URL("handbook/manifest.json", baseURL!).href,
+    );
+    const securityResponse = await request.get(
+      new URL(securityPath, baseURL!).href,
+    );
+    for (const response of [deploymentResponse, handbookResponse, securityResponse])
+      expect(response.status()).toBe(200);
+    const deployment = await deploymentResponse.json();
+    const securityBytes = await securityResponse.body();
+    expect(securityBytes.byteLength).toBeGreaterThan(0);
+    if (scenario.mode === "missing-entry")
+      deployment.files = deployment.files.filter(
+        (file: { path: string }) => file.path !== securityPath,
+      );
+    const servedSecurity = Buffer.from(
+      scenario.mode === "truncated-file"
+        ? securityBytes.subarray(0, -1)
+        : securityBytes,
+    );
+    if (scenario.mode === "tampered-file") {
+      servedSecurity[0] ^= 1;
+      expect(servedSecurity.byteLength).toBe(securityBytes.byteLength);
+    }
+    // A non-root base catches accidental origin-root URLs in the audit.
+    const prefix = "/Abliteration/";
+    const fixtures = new Map<string, Buffer>([
+      [`${prefix}deployment-manifest.json`, Buffer.from(JSON.stringify(deployment))],
+      [`${prefix}handbook/manifest.json`, await handbookResponse.body()],
+    ]);
+    if (scenario.mode !== "missing-file")
+      fixtures.set(`${prefix}${securityPath}`, servedSecurity);
+    const server = createServer((incoming, response) => {
+      const body = fixtures.get(incoming.url ?? "");
+      response.writeHead(body ? 200 : 404);
+      response.end(body ?? "Not found");
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("Audit fixture did not bind a TCP port");
+      const output = testInfo.outputPath("handbook-rejected-asset");
+      const result = await promisify(execFile)(process.execPath, [
+        "scripts/audit-handbook-live.mjs",
+        "--url", `http://127.0.0.1:${address.port}${prefix}`,
+        "--expected-sha", deployment.commit,
+        "--out", output,
+      ], {
+        cwd: process.cwd(),
+        env: process.env,
+        windowsHide: true,
+        timeout: 20_000,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(
+        () => ({ code: 0, stderr: "" }),
+        (error: { code: number; stderr: string }) => ({
+          code: error.code,
+          stderr: error.stderr,
+        }),
+      );
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(scenario.message);
+      const audit = JSON.parse(
+        await readFile(path.join(output, "audit.json"), "utf8"),
+      );
+      expect(audit.ok).toBe(false);
+      expect(audit.errors.join("\n")).toContain(scenario.message);
+      expect(audit.assets).toEqual([]);
+      expect(audit.pages).toEqual([]);
+      expect(audit.browsers).toEqual([]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        server.close(error => error ? reject(error) : resolve()),
+      );
+    }
+  });
+}
