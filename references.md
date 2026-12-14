@@ -249,4 +249,6 @@ The 2026-10-05 check distinguishes Heretic 1.4.0 stable from inspected developme
 
 ## December 2026 additive review
 
+**14 December supplement:** [How to tell fewer refusals from better answers](docs/reviewing-refusals.md) compares four proceedings papers and includes an offline, paired scoring example. The [link review](sources/research/README.md#citation-review-14-december-2026) preserves all 94 archived records.
+
 The [December research map](docs/research-december-2026.md) adds 14 primary records to the preserved catalogue, giving 94 distinct papers. [Machine catalogue](sources/research/catalog-2026-12.json) · [Reviewed versions and seeds](data/research-refresh-2026-12-seeds.json) · [Release and code provenance](sources/research/tooling-2026-12.json). The update is verified through 11 December and distinguishes preprints, abstract-level reviews, available source code, tagged releases and unperformed local reproduction.
