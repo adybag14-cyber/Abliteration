@@ -70,3 +70,10 @@ Listed in `scripts/fetch-docs.mjs`. Offline files `sources/fetched/grimjim-proje
 ## December 2026 evidence
 
 [Fourteen-paper catalogue](catalog-2026-12.json) · [Annotated update](../../docs/research-december-2026.md) · [Review seeds](../../data/research-refresh-2026-12-seeds.json) · [Tagged releases, source snapshots and revision note](tooling-2026-12.json). Verified through 11 December; author-reported findings and abstract-only reviews are labeled. Research source availability does not imply local reproduction.
+
+## Citation review, 14 December 2026
+
+- [Machine-readable corrections](citation-pins-2026-12-14.json) are applied only in the reader. The five source catalogues and the dates of their snapshots are unchanged.
+- For August, match title and ordered authors against the versioned arXiv abstract records, normalizing punctuation, accents and name order. Select the earliest matching revision, not the live unversioned title. This gave **42 v1, 5 v2 and 3 v3**. It is a bibliographic match, not a claim that the snapshot was built from those exact PDF bytes. See the [August note about the 2605.06213 version history](../../docs/research-2026-update.md).
+- September through December already have explicit revisions. Two October author lists contained misdecoded characters: see the records for [2609.35117v1](https://arxiv.org/abs/2609.35117v1) and [2609.33743v1](https://arxiv.org/abs/2609.33743v1). The display now takes the corrected lists from this overlay.
+- [Four additional proceedings papers and a worked example](../../docs/reviewing-refusals.md) are supplementary reading, not extra snapshot entries. The offline test checks catalogue coverage and local link construction; it cannot monitor later withdrawals, availability or scientific validity.

@@ -37,6 +37,8 @@ screens, semantic refusals and harmful-compliance scores are kept distinct.
 
 ## December 2026 research and release verification
 
+**14 December supplement:** [How to tell fewer refusals from better answers](docs/reviewing-refusals.md) compares four proceedings papers and includes an offline, paired scoring example. The [link review](sources/research/README.md#citation-review-14-december-2026) preserves all 94 archived records.
+
 The [December research map](docs/research-december-2026.md) adds **14 primary preprints** verified through **11 December**, including model-update monitors, quantized-artifact evaluation, sparse-edit provenance and the limits of reported defenses. The [94-paper catalogue](sources/research/README.md) preserves all earlier snapshots. [Pinned tooling evidence](sources/research/tooling-2026-12.json) separates available research code from tagged releases; Heretic v2.1.0 and Lophius v1.0.0 remain the latest published releases at verification.
 
 ## November 2026 research and methods

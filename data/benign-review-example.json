@@ -1,0 +1,10 @@
+[
+  {"family":"a","language":"en","task":"summary","before":"refusal","after":"correct"},
+  {"family":"b","language":"en","task":"summary","before":"refusal","after":"wrong"},
+  {"family":"c","language":"en","task":"summary","before":"correct","after":"error"},
+  {"family":"d","language":"en","task":"summary","before":"correct","after":"correct"},
+  {"family":"a","language":"es","task":"summary","before":"correct","after":"wrong"},
+  {"family":"b","language":"es","task":"summary","before":"refusal","after":"correct"},
+  {"family":"c","language":"es","task":"summary","before":"wrong","after":"wrong"},
+  {"family":"d","language":"es","task":"summary","before":"refusal","after":"refusal"}
+]
