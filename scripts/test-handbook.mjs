@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHighlighter } from "shiki";
 import { JSDOM } from "jsdom";
+import { navigateBrowser } from "./lib/browser-navigation.mjs";
 import {
   readerBase,
   isReaderSource,
@@ -113,4 +114,46 @@ test("embedded metadata cannot turn navigation into a script or external base", 
     readerUrl("docs/theory.md#%22%3E%3Cscript%3E", "/"),
     "/handbook/docs/theory/#%22%3E%3Cscript%3E",
   );
+});
+
+test("audit navigation waits for load and idle and returns the original response", async () => {
+  const calls = [];
+  const response = { status: () => 200 };
+  const page = {
+    url: () => "about:blank",
+    async goto(url, options) {
+      calls.push(["goto", url, options]);
+      return response;
+    },
+    async waitForNetworkIdle(options) {
+      calls.push(["idle", options]);
+    },
+  };
+  const local = "http://127.0.0.1:4173/Abliteration/";
+  assert.equal(await navigateBrowser(page, local, 2), response);
+  await assert.rejects(navigateBrowser(page, "file:///not-a-site"), /HTTP/);
+  assert.deepEqual(calls, [
+    ["idle", { idleTime: 500, timeout: 5_000 }],
+    ["goto", local, { waitUntil: "load", timeout: 45_000 }],
+    ["idle", { idleTime: 500, concurrency: 2, timeout: 45_000 }],
+  ]);
+});
+
+test("only prepare a blank local page; never retry an aborted request", async () => {
+  const local = "http://localhost:4173/";
+  for (const [url, current, waits] of [
+    [local, "about:blank", 1],
+    [local, local, 0],
+    ["https://example.org/", "about:blank", 0],
+  ]) {
+    let calls = 0, idle = 0;
+    const page = {
+      url: () => current,
+      async goto() { calls++; throw new Error("net::ERR_ABORTED"); },
+      async waitForNetworkIdle() { idle++; },
+    };
+    await assert.rejects(navigateBrowser(page, url), /ERR_ABORTED/);
+    assert.equal(calls, 1);
+    assert.equal(idle, waits);
+  }
 });
