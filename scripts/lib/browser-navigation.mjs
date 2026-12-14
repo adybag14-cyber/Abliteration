@@ -6,12 +6,14 @@ export async function navigateBrowser(page, destination, concurrency = 0) {
   const url = new URL(destination);
   if (!["http:", "https:"].includes(url.protocol))
     throw new Error("Audit navigation requires an HTTP(S) URL");
-  const [response] = await Promise.all([
-    page.waitForNavigation({ waitUntil: "load", timeout: 45_000 }),
-    page.evaluate((href) => {
-      window.location.assign(href);
-    }, url.href),
-  ]);
+  // A fresh Windows Chromium page can abort its first loopback request
+  // during startup. Give its initial blank document a quiet network window
+  // before the single request. Keep every request failure visible to audit.
+  if (["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
+      page.url() === "about:blank") {
+    await page.waitForNetworkIdle({ idleTime: 500, timeout: 5_000 });
+  }
+  const response = await page.goto(url.href, { waitUntil: "load", timeout: 45_000 });
   await page.waitForNetworkIdle({
     idleTime: 500,
     concurrency,
