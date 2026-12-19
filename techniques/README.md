@@ -287,3 +287,7 @@ Eval gates and corpora: [eval-driven-abliteration.md](eval-driven-abliteration.m
 ## October 2026 research connections
 
 [Adaptive interventions and ARA](../methods/adaptive-interventions-2026.md) and the [October evidence map](../docs/research-october-2026.md) add related methods and defensive/evaluation comparisons. These reference-only additions do not change the implemented technique IDs.
+
+## December 2026: Sandwich post-norm folding & Directional Quantized Abliteration (DQA)
+
+[Post-norm folding and Directional Quantized Abliteration (DQA)](post-norm-and-quantized-abliteration.md) documents exact post-sublayer RMSNorm folding for Gemma 2/3, OLMo 2, and Meta Muse-Glimmer 1.5 plus Lagrange-optimal 4-bit `uint4` integer projection (`dqa_project_fractional_q4` in Python and `dqa_project_int4` in C++26) that fixes the 99.5% RTNE 4-bit erasure trap without touching quantization scales or zero-point offsets.

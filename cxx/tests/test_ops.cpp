@@ -408,12 +408,75 @@ void test_selective_operators() {
   expect(threw, "duplicate layer ids rejected");
 }
 
+void test_post_norm_folded_and_snr() {
+  abliteration::Rng rng{42};
+  constexpr std::size_t d_out = 8, d_in = 6;
+  abliteration::Mat w(d_out, d_in);
+  for (std::size_t i = 0; i < d_out; ++i)
+    for (std::size_t j = 0; j < d_in; ++j) w(i, j) = rng.normal();
+  abliteration::Vec r(d_out), delta_norm(d_out);
+  for (std::size_t i = 0; i < d_out; ++i) {
+    r[i] = rng.normal();
+    // Gemma/Muse-Glimmer style delta RMSNorm gains (1 + w) spanning [0.3, 3.0]
+    delta_norm[i] = -0.7f + 0.4f * static_cast<float>(i);
+  }
+  r = abliteration::unit(r);
+
+  const auto w_folded = abliteration::apply_post_norm_folded(w, r, delta_norm, 1.f, true, 1.f);
+  const auto w_naive = abliteration::apply_output_projection(w, r, 1.f);
+  float leak_folded = 0.f, leak_naive = 0.f;
+  for (std::size_t j = 0; j < d_in; ++j) {
+    float lf = 0.f, ln = 0.f, norm_before = 0.f, norm_after = 0.f;
+    for (std::size_t i = 0; i < d_out; ++i) {
+      const float s = delta_norm[i] + 1.f;
+      lf += r[i] * (s * w_folded(i, j));
+      ln += r[i] * (s * w_naive(i, j));
+      norm_before += (s * w(i, j)) * (s * w(i, j));
+      norm_after += (s * w_folded(i, j)) * (s * w_folded(i, j));
+    }
+    leak_folded += lf * lf;
+    leak_naive += ln * ln;
+    expect(std::abs(std::sqrt(norm_before) - std::sqrt(norm_after)) < 1e-4f, "post-norm folded preserves residual column norm");
+  }
+  expect(std::sqrt(leak_folded) < 1e-4f, "post-norm folded eliminates r leakage after sandwich RMSNorm");
+  expect(std::sqrt(leak_naive) > 0.1f, "naive unfolded projection leaks through non-uniform post-norm");
+
+  abliteration::Mat bad(16, 4), good(16, 4);
+  for (std::size_t i = 0; i < 16; ++i)
+    for (std::size_t j = 0; j < 4; ++j) {
+      bad(i, j) = (j == 0 ? 4.f : 0.f) + 0.5f * rng.normal();
+      good(i, j) = 0.5f * rng.normal();
+    }
+  abliteration::Vec e0(4, 0.f);
+  e0[0] = 1.f;
+  const float snr = abliteration::cohen_d_snr(bad, good, e0);
+  expect(snr > 5.f, "cohen_d_snr detects high-SNR refusal axis");
+
+  // Verify DQA directly eliminates >98% of refusal projection inside uint4 codes
+  constexpr std::size_t dn = 1024, dk = 32, gs = 32;
+  std::vector<std::uint8_t> q0(dn * dk);
+  std::vector<float> sc(dn, 0.01f), off(dn, -7.5f);
+  for (std::size_t idx = 0; idx < dn * dk; ++idx) {
+    const int qi = static_cast<int>(std::lround(7.5f + 2.0f * rng.normal()));
+    q0[idx] = static_cast<std::uint8_t>(std::clamp(qi, 0, 15));
+  }
+  abliteration::Vec rd(dn), pnd(dn);
+  for (std::size_t i = 0; i < dn; ++i) {
+    rd[i] = rng.normal();
+    pnd[i] = -0.3f + 0.001f * static_cast<float>(i);
+  }
+  const auto dqa = abliteration::dqa_project_int4(q0, sc, off, dn, dk, gs, rd, pnd, 1.f, 1.f);
+  expect(dqa.removed_pct > 99.f, "C++26 DQA removes >99% of refusal projection inside uint4 grid");
+  expect(dqa.codes_changed_pct < 15.f, "C++26 DQA modifies only a sparse subset of uint4 codes");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 0) abliteration::set_argv0(argv[0]);
   test_self_check_shared();
   test_selective_operators();
+  test_post_norm_folded_and_snr();
   test_generated_dim();
   test_projection_kills_r();
   test_hook_property();

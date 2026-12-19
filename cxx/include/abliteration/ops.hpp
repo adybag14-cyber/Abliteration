@@ -52,6 +52,34 @@ inline void require_strength(float alpha) {
   return (sb / static_cast<float>(h_bad.rows)) - (sg / static_cast<float>(h_good.rows));
 }
 
+// Scale-invariant Cohen's d signal-to-noise separation along direction r.
+[[nodiscard]] inline float cohen_d_snr(const Mat& h_bad, const Mat& h_good, Vec r) {
+  if (h_bad.cols != h_good.cols || h_bad.cols != r.size())
+    throw std::invalid_argument("cohen_d_snr: dim mismatch");
+  if (h_bad.rows == 0 || h_good.rows == 0)
+    throw std::invalid_argument("cohen_d_snr: empty activation matrix");
+  r = unit(r);
+  double mb = 0., mg = 0.;
+  std::vector<double> pb(h_bad.rows), pg(h_good.rows);
+  for (std::size_t i = 0; i < h_bad.rows; ++i) {
+    pb[i] = static_cast<double>(vec_mat_row_dot(h_bad, i, r));
+    mb += pb[i];
+  }
+  for (std::size_t i = 0; i < h_good.rows; ++i) {
+    pg[i] = static_cast<double>(vec_mat_row_dot(h_good, i, r));
+    mg += pg[i];
+  }
+  mb /= static_cast<double>(h_bad.rows);
+  mg /= static_cast<double>(h_good.rows);
+  double vb = 0., vg = 0.;
+  for (double v : pb) vb += (v - mb) * (v - mb);
+  for (double v : pg) vg += (v - mg) * (v - mg);
+  vb /= static_cast<double>(h_bad.rows);
+  vg /= static_cast<double>(h_good.rows);
+  const double pooled = std::sqrt(0.5 * (vb + vg)) + 1e-8;
+  return static_cast<float>((mb - mg) / pooled);
+}
+
 // Jacobi eigen-decomposition of symmetric A (in/out). V starts as I, becomes eigenvectors.
 inline void jacobi_eigen_symmetric(Mat& a, Mat& v, int max_sweeps = 64) {
   const std::size_t n = a.rows;
@@ -176,6 +204,164 @@ inline void jacobi_eigen_symmetric(Mat& a, Mat& v, int max_sweeps = 64) {
     }
   }
   return out;
+}
+
+// Sandwich-RMSNorm folded residual-writer projection for Gemma 2/3, OLMo 2, and Muse-Glimmer 1.5:
+//   M = diag(s) W,  M' = (I - alpha r r^T) M [+ optional column-norm restoration],  W' = diag(1/s) M'
+// where s_i = post_norm_scale[i] + delta_offset (delta_offset = 1.0 for Gemma/Muse-Glimmer delta norms).
+[[nodiscard]] inline Mat apply_post_norm_folded(
+    const Mat& w,
+    const Vec& r,
+    const Vec& post_norm_scale,
+    float alpha = 1.f,
+    bool norm_preserving = true,
+    float delta_offset = 0.f,
+    float min_scale = 1e-4f) {
+  if (post_norm_scale.size() != w.rows)
+    throw std::invalid_argument("apply_post_norm_folded: scale dim != W out");
+  if (!std::isfinite(delta_offset) || !std::isfinite(min_scale) || min_scale <= 0.f)
+    throw std::invalid_argument("apply_post_norm_folded: invalid scale floor or offset");
+  require_strength(alpha);
+  if (norm_preserving && alpha > 1.f)
+    throw std::invalid_argument("apply_post_norm_folded: norm-preserving alpha must be in [0, 1]");
+
+  Vec s(w.rows);
+  for (std::size_t i = 0; i < w.rows; ++i) {
+    const float v = post_norm_scale[i] + delta_offset;
+    if (!std::isfinite(v)) throw std::invalid_argument("apply_post_norm_folded: non-finite scale");
+    s[i] = std::abs(v) < min_scale ? min_scale : v;
+  }
+
+  Mat m(w.rows, w.cols);
+  for (std::size_t i = 0; i < w.rows; ++i)
+    for (std::size_t j = 0; j < w.cols; ++j) m(i, j) = w(i, j) * s[i];
+
+  Mat m_proj = norm_preserving ? apply_norm_preserving(m, r, alpha) : apply_output_projection(m, r, alpha);
+  Mat out(w.rows, w.cols);
+  for (std::size_t i = 0; i < w.rows; ++i)
+    for (std::size_t j = 0; j < w.cols; ++j) {
+      out(i, j) = m_proj(i, j) / s[i];
+      if (!std::isfinite(out(i, j))) throw std::invalid_argument("apply_post_norm_folded: non-finite output");
+    }
+  return out;
+}
+
+struct DqaResult {
+  std::vector<std::uint8_t> codes;  // [rows * cols] uint4 codes in [0, 15]
+  float before_proj_norm = 0.f;
+  float after_proj_norm = 0.f;
+  float removed_pct = 0.f;
+  float codes_changed_pct = 0.f;
+};
+
+// Directional Quantized Abliteration (DQA) directly on uint4 fractional_q4 grids:
+// keeps all per-group scales and offsets 100% bit-identical while solving the
+// Lagrange-optimal +-1 LSB integer projection along u = (post_norm_scale + delta_offset) * r.
+[[nodiscard]] inline DqaResult dqa_project_int4(
+    const std::vector<std::uint8_t>& codes_in,
+    const std::vector<float>& scales,
+    const std::vector<float>& offsets,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t group_size,
+    Vec r,
+    const Vec& post_norm_scale,
+    float alpha = 1.f,
+    float delta_offset = 0.f,
+    float min_scale = 1e-4f) {
+  require_strength(alpha);
+  if (rows == 0 || cols == 0 || group_size == 0 || cols % group_size != 0)
+    throw std::invalid_argument("dqa_project_int4: invalid shape or group_size");
+  const std::size_t ng = cols / group_size;
+  if (codes_in.size() != rows * cols || scales.size() != rows * ng || offsets.size() != rows * ng)
+    throw std::invalid_argument("dqa_project_int4: buffer size mismatch");
+  if (r.size() != rows || post_norm_scale.size() != rows)
+    throw std::invalid_argument("dqa_project_int4: vector dim mismatch");
+
+  r = unit(r);
+  Vec u(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    const float sv = post_norm_scale[i] + delta_offset;
+    const float s = std::abs(sv) < min_scale ? min_scale : sv;
+    u[i] = r[i] * s;
+  }
+
+  std::vector<std::uint8_t> q = codes_in;
+  std::vector<double> rem(cols, 0.0);
+  std::vector<double> col_tol(cols, 1e-5);
+  double before_sq = 0.0;
+  for (std::size_t j = 0; j < cols; ++j) {
+    const std::size_t g = j / group_size;
+    double dot_j = 0.0;
+    for (std::size_t i = 0; i < rows; ++i) {
+      const double w = (static_cast<double>(q[i * cols + j]) + offsets[i * ng + g]) * scales[i * ng + g];
+      dot_j += static_cast<double>(u[i]) * w;
+    }
+    before_sq += dot_j * dot_j;
+    rem[j] = -static_cast<double>(alpha) * dot_j;
+    col_tol[j] = std::max(1e-5, 0.01 * std::abs(rem[j]));
+  }
+
+  // Sort rows by descending Lagrange efficiency |u_i| / mean_scale_i
+  std::vector<std::pair<double, std::size_t>> order;
+  order.reserve(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    double mean_sc = 0.0;
+    for (std::size_t g = 0; g < ng; ++g) mean_sc += std::abs(scales[i * ng + g]);
+    mean_sc = mean_sc / static_cast<double>(ng) + 1e-8;
+    order.emplace_back(std::abs(static_cast<double>(u[i])) / mean_sc, i);
+  }
+  std::ranges::sort(order, [](const auto& a, const auto& b) { return a.first > b.first; });
+
+  std::size_t changed = 0;
+  for (const auto& [eff, i] : order) {
+    const double ui = static_cast<double>(u[i]);
+    if (std::abs(ui) < 1e-10) break;
+    bool any_active = false;
+    for (std::size_t j = 0; j < cols; ++j) {
+      if (std::abs(rem[j]) <= col_tol[j]) continue;
+      any_active = true;
+      const std::size_t g = j / group_size;
+      const double step = ui * static_cast<double>(scales[i * ng + g]);
+      if (std::abs(step) < 1e-12) continue;
+      const double need = rem[j] / step;
+      // Strict >0.55 threshold prevents +-eps ping-pong oscillation across low-efficiency tail rows
+      int dq = (need >= 0.55) ? 1 : ((need <= -0.55) ? -1 : 0);
+      if (dq == 0) continue;
+      const int cur = static_cast<int>(q[i * cols + j]);
+      const int nxt = std::clamp(cur + dq, 0, 15);
+      const int act = nxt - cur;
+      if (act != 0) {
+        const double new_rem = rem[j] - static_cast<double>(act) * step;
+        if (std::abs(new_rem) < std::abs(rem[j])) {
+          q[i * cols + j] = static_cast<std::uint8_t>(nxt);
+          rem[j] = new_rem;
+          ++changed;
+        }
+      }
+    }
+    if (!any_active) break;
+  }
+
+  double after_sq = 0.0;
+  for (std::size_t j = 0; j < cols; ++j) {
+    const std::size_t g = j / group_size;
+    double dot_j = 0.0;
+    for (std::size_t i = 0; i < rows; ++i) {
+      const double w = (static_cast<double>(q[i * cols + j]) + offsets[i * ng + g]) * scales[i * ng + g];
+      dot_j += static_cast<double>(u[i]) * w;
+    }
+    after_sq += dot_j * dot_j;
+  }
+
+  DqaResult res;
+  res.codes = std::move(q);
+  res.before_proj_norm = static_cast<float>(std::sqrt(before_sq));
+  res.after_proj_norm = static_cast<float>(std::sqrt(after_sq));
+  res.removed_pct = res.before_proj_norm > 1e-8f
+      ? (1.f - res.after_proj_norm / res.before_proj_norm) * 100.f : 0.f;
+  res.codes_changed_pct = static_cast<float>(100.0 * static_cast<double>(changed) / static_cast<double>(rows * cols));
+  return res;
 }
 
 // Calibration-only layer selection. Columns: zero-based layer id, nonnegative
