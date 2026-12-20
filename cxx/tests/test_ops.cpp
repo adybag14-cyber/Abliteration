@@ -3,6 +3,7 @@
 #include "abliteration/paths.hpp"
 #include "abliteration/self_check.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -470,29 +471,98 @@ void test_post_norm_folded_and_snr() {
   expect(dqa.codes_changed_pct < 15.f, "C++26 DQA modifies only a sparse subset of uint4 codes");
 }
 
+void test_rdqa_fold_step() {
+  using abliteration::Mat;
+  // Row 0 would improve the selected component but harm the joint residual.
+  Mat u(3, 2), scale(3, 2), rem(2, 6);
+  u.data = {1.f, 2.f, 1.f, .25f, -1.f, 0.f};
+  scale.data = {1.f, .5f, 1.f, .5f, 1.f, .5f};
+  rem.data = {1.f, -1.f, .54f, .31f, -1.f, .9f, 0.f, 0.f, 0.f, .2f, 0.f, 0.f};
+  const std::array<std::size_t, 3> rows{0, 1, 2};
+  const std::vector<std::uint8_t> base{
+      8, 8, 8, 8, 0, 8,
+      8, 8, 8, 8, 0, 8,
+      8, 15, 8, 8, 15, 8};
+  auto q = base;
+  q[11] = 9;
+  q[17] = 7;  // both candidates for the last column already at the cumulative limit
+  const auto n = abliteration::rdqa_fold_step(q, base, scale, u, rem, rows, 0);
+  expect(n == 3, "RDQA picks one joint winner per eligible column");
+  expect(q == std::vector<std::uint8_t>{
+      8, 8, 8, 8, 0, 8,
+      8, 7, 8, 9, 0, 9,
+      7, 15, 8, 8, 15, 7}, "RDQA respects saturation, sign, threshold and cumulative limit");
+  expect(rem(0, 0) == 0.f && rem(0, 1) == 0.f && rem(1, 1) == .25f,
+         "RDQA updates the entire rank vector");
+  expect(std::abs(rem(0, 3) + .19f) < 1e-6f && std::abs(rem(1, 3) - .075f) < 1e-6f,
+         "RDQA uses the correct group scale");
+  expect(abliteration::rdqa_fold_step(q, base, scale, u, rem, rows, 1) == 0,
+         "a subsequent direction cannot undo a joint improvement");
+  bool threw = false;
+  try { abliteration::rdqa_fold_step(q, base, scale, u, rem, rows, 0, 1, .49); }
+  catch (const std::invalid_argument&) { threw = true; }
+  expect(threw, "RDQA rejects thresholds below half a step");
+}
+
+void test_q4_scale_offset_grad() {
+  using abliteration::Mat;
+  Mat x(3, 4), dy(3, 2), sc(2, 2), off(2, 2);
+  x.data = {1.f, 2.f, 3.f, 4.f, -2.f, .5f, .25f, 1.f, 0.f, 1.f, -1.f, .75f};
+  dy.data = {1.f, -1.f, 2.f, .25f, -.5f, .75f};
+  sc.data = {.125f, .25f, .0625f, .5f};
+  off.data = {-7.5f, -8.f, -6.25f, -7.75f};
+  std::vector<std::uint8_t> q{0, 15, 3, 5, 9, 4, 14, 2};
+  const auto grad = abliteration::q4_scale_offset_grad(x, dy, q, sc, off);
+  // Central differences of <dY, X W^T> with exactly representable perturbations.
+  const auto loss = [&]() {
+    double value = 0.;
+    for (std::size_t t = 0; t < x.rows; ++t) {
+      for (std::size_t i = 0; i < dy.cols; ++i) {
+        double y = 0.;
+        for (std::size_t j = 0; j < x.cols; ++j)
+          y += static_cast<double>(x(t, j)) * (q[i * x.cols + j] + off(i, j / 2)) * sc(i, j / 2);
+        value += y * dy(t, i);
+      }
+    }
+    return value;
+  };
+  const auto check = [&](Mat& param, const Mat& analytic) {
+    constexpr float h = 1.f / 1024.f;
+    for (std::size_t g = 0; g < param.data.size(); ++g) {
+      const float v = param.data[g];
+      param.data[g] = v + h;
+      const double plus = loss();
+      param.data[g] = v - h;
+      const double minus = loss();
+      param.data[g] = v;
+      expect(std::abs((plus - minus) / (2. * h) - analytic.data.at(g)) < 1e-5,
+             "Q4-SO-FT matches central differences for every group");
+    }
+  };
+  check(sc, grad.d_scale);
+  check(off, grad.d_offset);
+  q.back() = 16;
+  bool threw = false;
+  try { (void)abliteration::q4_scale_offset_grad(x, dy, q, sc, off); }
+  catch (const std::invalid_argument&) { threw = true; }
+  expect(threw, "Q4 gradients reject non-uint4 codes");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 0) abliteration::set_argv0(argv[0]);
-  test_self_check_shared();
-  test_selective_operators();
-  test_post_norm_folded_and_snr();
-  test_generated_dim();
-  test_projection_kills_r();
-  test_hook_property();
-  test_eval_generated();
-  test_svd_refuses_large_d();
-  test_eval_empty_is_not_safety();
-  test_json_field();
-  test_hostile_inputs_fail_closed();
-  test_find_examples_dir_via_exe();
-  test_resolve_eval_jsonl_via_examples();
-  test_find_shipped_file();
-  test_shipped_examples();
+  constexpr std::array suites{
+      test_self_check_shared, test_selective_operators, test_post_norm_folded_and_snr,
+      test_rdqa_fold_step, test_q4_scale_offset_grad, test_generated_dim, test_projection_kills_r,
+      test_hook_property, test_eval_generated, test_svd_refuses_large_d, test_eval_empty_is_not_safety,
+      test_json_field, test_hostile_inputs_fail_closed, test_find_examples_dir_via_exe,
+      test_resolve_eval_jsonl_via_examples, test_find_shipped_file, test_shipped_examples};
+  for (const auto suite : suites) suite();
   if (fails) {
     std::cerr << fails << " test(s) failed\n";
     return 1;
   }
-  std::cout << "ok 13 suites (self-check + generated + hostile-input + empty-eval + shipped examples + exe paths + resolve_eval_jsonl + find_shipped_file)\n";
+  std::cout << "ok " << suites.size() << " suites\n";
   return 0;
 }

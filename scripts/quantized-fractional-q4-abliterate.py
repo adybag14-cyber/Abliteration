@@ -27,7 +27,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load, save, save_file
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -38,7 +38,10 @@ from abliteration_math import (  # noqa: E402
     apply_subspace,
     dequantize_fractional_q4,
     dqa_project_fractional_q4,
+    q4_scale_offset_gradients,
+    q4_scale_offset_reparam,
     quantize_fractional_q4_grid_preserving,
+    rdqa_fold_fractional_q4,
 )
 from checkpoint_tools import parse_layers, sha256  # noqa: E402
 
@@ -259,9 +262,70 @@ def verify_fractional_q4_candidate(base_dir: Path, candidate_dir: Path) -> dict:
     return {"verified": True, "changed_tensors": len(changed), "untouched_tensors": untouched}
 
 
-def main() -> int:
+def demo_rdqa_fold() -> dict:
+    """Deterministic small CPU example with a dense update far below one Q4 bin."""
+    gen = torch.Generator().manual_seed(43)
+    n, k, rank = 1024, 256, 32
+    codes = torch.randint(16, (n, k), generator=gen, dtype=torch.uint8)
+    scale = (0.0022 + 0.0004 * torch.rand(n, 1, generator=gen)).half()
+    offset = (-7.5 + 0.2 * torch.randn(n, 1, generator=gen)).half()
+    gain = torch.linspace(-1.25, 1.25, n).exp()
+    b = torch.randn(n, rank, generator=gen)
+    a = torch.randn(rank, k, generator=gen)
+    factor = 0.92 * 2.0
+    a *= 3.2e-5 / (factor * (b @ a).abs().median())
+    _, _, _, stats = rdqa_fold_fractional_q4(codes, scale, offset, gain, a, b, 2.0)
+    return {
+        "demo": "rdqa_fold", "fixture": "synthetic CPU", "shape": [n, k], "group_size": 256,
+        "median_abs_delta": float((factor * (b @ a)).abs().median()),
+        "median_scale": float(scale.float().median()), **stats,
+    }
+
+
+def demo_q4_so_grad() -> dict:
+    """Check the STE chain rule and round-trip one update through safetensors in memory."""
+    gen = torch.Generator().manual_seed(47)
+    codes = torch.randint(16, (4, 512), generator=gen, dtype=torch.uint8)
+    packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+    sc = (0.0022 + 0.0004 * torch.rand(4, 2, generator=gen)).half()
+    off = (-7.5 + 0.2 * torch.randn(4, 2, generator=gen)).half()
+    x = torch.randn(5, 512, generator=gen, dtype=torch.float64)
+    dy = torch.randn(5, 4, generator=gen, dtype=torch.float64)
+    us, uo = (torch.zeros_like(sc, dtype=torch.float32, requires_grad=True) for _ in range(2))
+    s, o = q4_scale_offset_reparam(sc, off, us, uo)
+    # Use rounded values on the forward pass, identity derivative on the backward pass.
+    s_ste, o_ste = ((v + (v.half().float() - v).detach()).double() for v in (s, o))
+    w = (codes + o_ste.repeat_interleave(256, 1)) * s_ste.repeat_interleave(256, 1)
+    ref_s, ref_o, ref_us, ref_uo = torch.autograd.grad(x @ w.T, (s_ste, o_ste, us, uo), dy)
+    ds, do = q4_scale_offset_gradients(x, dy, codes, sc, off)
+    grad_err = max(float((ds - ref_s).abs().max()), float((do - ref_o).abs().max()))
+    dus, duo = ds * sc, do
+    ste_err = max(float((dus - ref_us).abs().max()), float((duo - ref_uo).abs().max()))
+
+    new_s, new_o = q4_scale_offset_reparam(sc, off, -0.01 * dus.float(), -0.05 * duo.float())
+    values = {"weight_packed": packed, "weight_scale": new_s.half(), "weight_offset": new_o.half()}
+    restored = load(save(values))
+    exact = all(torch.equal(t.view(torch.uint8), restored[k].view(torch.uint8)) for k, t in values.items())
+    forward = (codes + new_o.half().float().repeat_interleave(256, 1)) * new_s.half().float().repeat_interleave(256, 1)
+    deployed = dequantize_fractional_q4(restored["weight_packed"], restored["weight_scale"], restored["weight_offset"])
+    fold_err = float((forward - deployed).abs().max())
+    changed_s, changed_o = int((sc != values["weight_scale"]).sum()), int((off != values["weight_offset"]).sum())
+    if not (grad_err < 1e-5 and ste_err < 1e-5 and exact and fold_err == 0 and changed_s and changed_o):
+        raise RuntimeError("Q4-SO-FT gradient or FP16 deployment check failed")
+    return {
+        "demo": "q4_scale_offset", "fixture": "synthetic CPU", "max_abs_gradient_error": grad_err,
+        "max_abs_ste_gradient_error": ste_err, "scales_updated": changed_s, "offsets_updated": changed_o,
+        "safetensors_bit_exact": exact, "max_abs_folding_error": fold_err,
+        "packed_bytes_changed": int((restored["weight_packed"] != packed).sum()),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    demos = ap.add_mutually_exclusive_group()
+    demos.add_argument("--demo-rdqa-fold", action="store_true", help="CPU RTNE vs RDQA-Fold retention and orthogonal error")
+    demos.add_argument("--demo-q4-so-grad", action="store_true", help="CPU Q4-SO-FT gradients and bit-exact FP16 deployment")
+    sub = ap.add_subparsers(dest="cmd")
     p_app = sub.add_parser("apply", help="Apply selective post-norm-folded surgery to fractional_q4 checkpoint")
     p_app.add_argument("--model", type=Path, required=True)
     p_app.add_argument("--direction", type=Path, required=True)
@@ -279,7 +343,14 @@ def main() -> int:
     p_ver.add_argument("--base", type=Path, required=True)
     p_ver.add_argument("--candidate", type=Path, required=True)
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.demo_rdqa_fold or args.demo_q4_so_grad:
+        if args.cmd:
+            ap.error("run a demo separately from apply or verify")
+        print(json.dumps(demo_rdqa_fold() if args.demo_rdqa_fold else demo_q4_so_grad(), indent=2))
+        return 0
+    if not args.cmd:
+        ap.error("choose apply, verify, --demo-rdqa-fold or --demo-q4-so-grad")
     if args.cmd == "verify":
         print(json.dumps(verify_fractional_q4_candidate(args.base, args.candidate), indent=2))
         return 0

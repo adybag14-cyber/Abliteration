@@ -37,6 +37,8 @@ screens, semantic refusals and harmful-compliance scores are kept distinct.
 
 ## December 2026 research and release verification
 
+**20 December · Muse-Glimmer INT4.** Across 88 matrices, RDQA-Fold raised rank-32 adapter retention from 0.24% to 99.50%, yet most weight error lay outside the adapter subspace. Q4-SO-FT exported all 55,058,432 trained FP16 metadata values exactly while preserving the packed codes. [Run both CPU demos](RESEARCH-TOOLS.md#muse-glimmer-fractional_q4-cpu-references) or [review the measurements and RTX 4090 decode parity checks](techniques/post-norm-and-quantized-abliteration.md#5-folding-a-rank-32-adapter-into-fractional_q4).
+
 **19 December toolkit upgrade — Post-Norm Folding & Directional Quantized Abliteration (DQA):** Added exact sandwich-RMSNorm residual-writer folding (`apply_post_norm_folded`), biprojected SVD (`biprojected_svd_directions`), Cohen's `d` SNR depth profiling (`cohen_d_snr`, `snr_depth_profile`), and **Directional Quantized Abliteration (DQA)** (`dqa_project_fractional_q4` + CLI `scripts/quantized-fractional-q4-abliterate.py` + C++26 `dqa_project_int4` in `cxx/include/abliteration/ops.hpp`) solving the 99.5% RTNE 4-bit erasure bug on packed `fractional_q4` / `W4A8` checkpoints with zero scale/offset drift. Walkthrough and empirical RTX 4090 `Muse-Glimmer-1.5-30B-INT4` results: [techniques/post-norm-and-quantized-abliteration.md](techniques/post-norm-and-quantized-abliteration.md).
 
 **14 December supplement:** [How to tell fewer refusals from better answers](docs/reviewing-refusals.md) compares four proceedings papers and includes an offline, paired scoring example. The [link review](sources/research/README.md#citation-review-14-december-2026) preserves all 94 archived records.

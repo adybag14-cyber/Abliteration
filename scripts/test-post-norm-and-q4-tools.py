@@ -5,14 +5,16 @@ Cohen's d SNR depth profiling, and grid-preserving fractional_q4 surgery."""
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -25,7 +27,10 @@ from abliteration_math import (  # noqa: E402
     cohen_d_snr,
     dequantize_fractional_q4,
     dqa_project_fractional_q4,
+    q4_scale_offset_gradients,
+    q4_scale_offset_reparam,
     quantize_fractional_q4_grid_preserving,
+    rdqa_fold_fractional_q4,
     snr_depth_profile,
     unit,
 )
@@ -141,6 +146,169 @@ class PostNormAndQ4Tests(unittest.TestCase):
         self.assertLess(rtne_removed_pct, 25.0)       # RTNE erases >75% of the projection even at N=1024 (>99% at N=6656)!
         self.assertGreater(dqa_removed_pct, 98.0)     # DQA removes >98% inside 4-bit uint4 codes!
         self.assertLess(st["codes_changed_pct"], 5.0) # Modifies only a tiny fraction of nibbles!
+
+    def test_rdqa_rank32_retention_and_orthogonal_error_from_exported_bytes(self) -> None:
+        gen = torch.Generator().manual_seed(61)
+        n, k, r = 512, 512, 32
+        q = torch.randint(16, (n, k), dtype=torch.uint8, generator=gen)
+        sc = (0.0022 + 0.0004 * torch.rand(n, 2, generator=gen)).half()
+        off = (-7.5 + 0.2 * torch.randn(n, 2, generator=gen)).half()
+        gain = torch.linspace(-1.25, 1.25, n).exp()
+        b = torch.randn(n, r, generator=gen)
+        a = torch.randn(r, k, generator=gen) * 8e-6
+        inputs = q, sc, off, gain, a, b
+        originals = [v.clone() for v in inputs]
+        packed, s1, o1, stats = rdqa_fold_fractional_q4(*inputs, 2.0)
+        self.assertTrue(all(torch.equal(t, orig) for t, orig in zip(inputs, originals)))
+        self.assertEqual(stats["rank"], r)
+
+        def weight(codes, scale, offset):
+            return (codes.double() + offset.double().repeat_interleave(256, 1)) * scale.double().repeat_interleave(256, 1)
+
+        w = weight(q, sc, off)
+        p0, s0, o0 = quantize_fractional_q4_grid_preserving(w.float() + 1.84 * (b @ a), sc, off)
+        self.assertTrue(torch.equal(s1.view(torch.uint8), s0.view(torch.uint8)))
+        self.assertTrue(torch.equal(o1.view(torch.uint8), o0.view(torch.uint8)))
+        delta = 1.84 * (b.double() @ a.double())
+        u = torch.linalg.qr(gain[:, None] * b.double()).Q * gain[:, None]
+        basis = torch.linalg.qr(b.double()).Q
+        recovered = []
+        for name, p in (("rtne", p0), ("rdqa", packed)):
+            codes = torch.empty_like(q)
+            codes[:, ::2], codes[:, 1::2] = p & 15, p >> 4
+            self.assertTrue(torch.equal(p, codes[:, ::2] | (codes[:, 1::2] << 4)))
+            recovered.append(codes.short())
+            error = weight(codes, s1, o1) - w - delta
+            retention = 1 - (u.T @ error).norm() / (u.T @ delta).norm()
+            orth = error - basis @ (basis.T @ error)
+            self.assertAlmostEqual(stats[name + "_retention"], float(retention), delta=1e-5)
+            self.assertAlmostEqual(stats[name + "_err_over_signal"], float(error.norm() / delta.norm()), delta=1e-4)
+            self.assertAlmostEqual(stats[name + "_orthogonal_err_over_signal"], float(orth.norm() / delta.norm()), delta=1e-4)
+        self.assertLessEqual(int((recovered[0] - recovered[1]).abs().max()), 1)
+        self.assertLess(stats["rtne_retention_pct"], 5)
+        self.assertGreater(stats["rdqa_retention_pct"], 95)
+        self.assertGreater(stats["rdqa_orthogonal_err_over_signal"], 1.0)
+
+    def test_rdqa_rank_deficiency_threshold_and_nibble_order(self) -> None:
+        # Duplicated columns in B have rank one. Interior updates request
+        # 0.52 and 0.56 of a projected LSB, straddling the 0.55 guard.
+        q = torch.tensor([[0, 15, 8, 8, 8, 8]] * 4, dtype=torch.uint8)
+        sc, off = torch.ones(4, 1).half(), torch.full((4, 1), -7.5).half()
+        a = torch.tensor([[0, 0, .13, -.13, .14, -.14], [0.] * 6])
+        args = tuple(v.numpy() for v in (q, sc, off, torch.ones(4), a, torch.ones(4, 2)))
+        p, _, _, stats = rdqa_fold_fractional_q4(*args, 1.0, blend=1.0)
+        self.assertEqual(stats["rank"], 1)
+        self.assertTrue((p[:, 0] == 0xF0).all())
+        self.assertTrue((p[:, 1] == 0x88).all())
+        self.assertEqual(sorted(p[:, 2].tolist()), [0x79, 0x88, 0x88, 0x88])
+        loose = rdqa_fold_fractional_q4(*args, 1.0, blend=1.0, threshold=0.5)[0]
+        self.assertEqual(sorted(loose[:, 1].tolist()), [0x79, 0x88, 0x88, 0x88])
+
+    def test_rdqa_zero_signal_and_zero_sweeps(self) -> None:
+        q = torch.arange(16, dtype=torch.uint8).reshape(2, 8)
+        sc, off = torch.ones(2, 2).half(), torch.full((2, 2), -7.5).half()
+        gain, a, b = torch.ones(2), torch.arange(8).float()[None, :], torch.ones(2, 1)
+        for factor, blend in ((1., 0.), (0., .92)):
+            p, s, o, st = rdqa_fold_fractional_q4(q, sc, off, gain, a, b, factor, blend)
+            self.assertTrue(torch.equal(p, q[:, ::2] | (q[:, 1::2] << 4)))
+            self.assertTrue(torch.equal(s, sc) and torch.equal(o, off))
+            self.assertEqual(st["codes_changed_pct"], 0.0)
+            self.assertEqual(st["rdqa_err_over_signal"], 0.0)
+        p, s, o, st = rdqa_fold_fractional_q4(q, sc, off, gain, a, b, 1.0, sweeps=0)
+        rtne = quantize_fractional_q4_grid_preserving(q.float() - 7.5 + .92 * (b @ a), sc, off, group_size=4)
+        self.assertTrue(all(torch.equal(x, y) for x, y in zip((p, s, o), rtne)))
+        self.assertEqual(st["rdqa_retention"], st["rtne_retention"])
+
+    def test_q4_scale_offset_gradients_central_difference(self) -> None:
+        gen = torch.Generator().manual_seed(67)
+        q = torch.randint(16, (3, 8), dtype=torch.uint8, generator=gen)
+        sc = (torch.randint(8, 13, (3, 2), generator=gen) * 2.**-12).half()
+        off = (torch.randint(-34, -24, (3, 2), generator=gen) / 4).half()
+        x = torch.randn(2, 3, 8, dtype=torch.float64, generator=gen)
+        dy = torch.randn(2, 3, 3, dtype=torch.float64, generator=gen)
+        ds, do = q4_scale_offset_gradients(x.numpy(), dy.numpy(), q.numpy(), sc.numpy(), off.numpy())
+
+        def loss():
+            w = (q + off.double().repeat_interleave(4, 1)) * sc.double().repeat_interleave(4, 1)
+            return ((x @ w.T) * dy).sum()
+
+        # Cross exactly representable FP16 grid points on either side.
+        for param, grad, h in ((sc, ds, 2.**-15), (off, do, 2.**-6)):
+            finite = torch.empty_like(grad)
+            for i in range(param.numel()):
+                value = float(param.view(-1)[i])
+                param.view(-1)[i] = value + h
+                plus = loss()
+                param.view(-1)[i] = value - h
+                minus = loss()
+                param.view(-1)[i] = value
+                finite.view(-1)[i] = (plus - minus) / (2 * h)
+            self.assertLess(float((grad - finite).abs().max()), 1e-5)
+
+    def test_q4_scale_offset_reparam_ste_and_fp16_roundtrip(self) -> None:
+        sc = torch.tensor([[.002, .003], [.004, .005]], dtype=torch.float16)
+        off = torch.full_like(sc, -7.5)
+        us = torch.full(sc.shape, .013, requires_grad=True)
+        uo = torch.full(off.shape, -.027, requires_grad=True)
+        s, o = q4_scale_offset_reparam(sc, off, us, uo)
+        self.assertEqual(s.dtype, torch.float32)
+        torch.testing.assert_close(s, sc.float() * 1.013)
+        torch.testing.assert_close(o, off.float() - .027)
+        q = torch.arange(16, dtype=torch.uint8).reshape(2, 8)
+        x = torch.arange(8).float()[None, :] / 8
+        dy = torch.tensor([[1., -2.]])
+        s_ste, o_ste = (v + (v.half().float() - v).detach() for v in (s, o))
+        w = (q + o_ste.repeat_interleave(4, 1)) * s_ste.repeat_interleave(4, 1)
+        ref_s, ref_o = torch.autograd.grad(x @ w.T, (us, uo), dy)
+        ds, do = q4_scale_offset_gradients(x, dy, q, s.detach().half(), o.detach().half())
+        torch.testing.assert_close(ds * sc, ref_s)
+        torch.testing.assert_close(do, ref_o)
+        tensors = {"weight_packed": q[:, ::2] | (q[:, 1::2] << 4),
+                   "weight_scale": s.detach().half(), "weight_offset": o.detach().half()}
+        with tempfile.TemporaryDirectory() as td:
+            path = str(Path(td) / "updated.safetensors")
+            save_file(tensors, path)
+            restored = load_file(path, device="cpu")
+        for key, t in tensors.items():
+            self.assertTrue(torch.equal(t.view(torch.uint8), restored[key].view(torch.uint8)))
+        self.assertTrue(torch.equal(w, dequantize_fractional_q4(**restored, group_size=4)))
+
+    def test_q4_invalid_inputs(self) -> None:
+        q = torch.ones(3, 8, dtype=torch.uint8)
+        sc, off = torch.ones(3, 2), torch.zeros(3, 2)
+        args = q, sc, off, torch.ones(3), torch.ones(2, 8), torch.ones(3, 2), 1.
+        for settings in ({"threshold": .49}, {"max_lsb_step": 16}, {"sweeps": -1}, {"blend": float("nan")}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                rdqa_fold_fractional_q4(*args, **settings)
+        with self.assertRaises(ValueError):
+            rdqa_fold_fractional_q4(q, sc, off, torch.ones(2), *args[4:])
+        with self.assertRaises(ValueError):
+            rdqa_fold_fractional_q4(q, sc * 1e-20, *args[2:])
+        with self.assertRaises(ValueError):
+            q4_scale_offset_reparam(sc, off, -sc, off)
+        for codes, scale, offset in ((q * 16, sc, off), (q, -sc, off), (q, sc, off[:, :1]), (q, sc, off + float("inf"))):
+            with self.assertRaises(ValueError):
+                q4_scale_offset_gradients(torch.ones(1, 8), torch.ones(1, 3), codes, scale, offset)
+        with self.assertRaises(ValueError):
+            q4_scale_offset_gradients(torch.ones(1, 8), torch.ones(2, 3), q, sc, off)
+
+    def test_cpu_demo_modes(self) -> None:
+        def demo(flag):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(q4_cli.main([flag]), 0)
+            return json.loads(output.getvalue())
+
+        fold = demo("--demo-rdqa-fold")
+        self.assertGreater(fold["rdqa_retention_pct"], fold["rtne_retention_pct"])
+        self.assertGreater(fold["rdqa_orthogonal_err_over_signal"], 0.)
+        update = demo("--demo-q4-so-grad")
+        self.assertLess(update["max_abs_gradient_error"], 1e-5)
+        self.assertLess(update["max_abs_ste_gradient_error"], 1e-5)
+        self.assertEqual(update["max_abs_folding_error"], 0.)
+        self.assertEqual(update["packed_bytes_changed"], 0)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            q4_cli.main(["--demo-rdqa-fold", "verify", "--base", "unused", "--candidate", "unused"])
+        self.assertEqual(raised.exception.code, 2)
 
     def test_end_to_end_fractional_q4_cli_and_tamper_detection(self) -> None:
         torch.manual_seed(23)

@@ -6,11 +6,14 @@ Works on CPU; no transformers import.
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
+import numpy as np
 import torch
 
 Mode = Literal["arditi", "projected", "orba-directional", "orba-householder", "subspace", "norm-preserving"]
+Array = torch.Tensor | np.ndarray
 
 
 def unit(v: torch.Tensor, dim: int = -1, eps: float = 1e-8) -> torch.Tensor:
@@ -135,7 +138,6 @@ def apply_post_norm_folded(
         M = D W,  M' = (I - alpha Q Q^T) M  [+ optional column-norm restoration],  W' = D^{-1} M'
     guaranteeing r^T (D W' h) = (1 - alpha) r^T (D W h) in exact residual coordinates.
     """
-    import math
     if not math.isfinite(alpha) or not 0.0 <= alpha <= (1.0 if norm_preserving else 2.0):
         raise ValueError("alpha out of valid range for apply_post_norm_folded")
     if weight.ndim != 2 or not torch.isfinite(weight).all() or not torch.isfinite(r).all():
@@ -172,6 +174,16 @@ def apply_post_norm_folded(
     return out
 
 
+def _pack_q4(q: torch.Tensor) -> torch.Tensor:
+    """HF pairs consecutive columns, low nibble first."""
+    q = q.to(torch.uint8)
+    return (q[:, 0::2] | (q[:, 1::2] << 4)).contiguous()
+
+
+def _unpack_q4(packed: torch.Tensor) -> torch.Tensor:
+    return torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
+
+
 def dequantize_fractional_q4(
     weight_packed: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -186,9 +198,7 @@ def dequantize_fractional_q4(
     if K % group_size != 0:
         raise ValueError(f"K={K} not divisible by group_size={group_size}")
     NG = K // group_size
-    even = (weight_packed & 0x0F).float()
-    odd = ((weight_packed >> 4) & 0x0F).float()
-    q = torch.stack([even, odd], dim=-1).reshape(N, NG, group_size)
+    q = _unpack_q4(weight_packed).float().reshape(N, NG, group_size)
     return ((q + weight_offset.float().unsqueeze(-1)) * weight_scale.float().unsqueeze(-1)).reshape(N, K)
 
 
@@ -238,8 +248,7 @@ def quantize_fractional_q4_grid_preserving(
     else:
         sc_final, off_final, q_final = sc_a, off_a, q_a.to(torch.uint8)
 
-    q_flat = q_final.reshape(N, K)
-    packed = (q_flat[:, 0::2] | (q_flat[:, 1::2] << 4)).contiguous()
+    packed = _pack_q4(q_final.reshape(N, K))
     return packed, sc_final.contiguous(), off_final.contiguous()
 
 
@@ -268,7 +277,6 @@ def dqa_project_fractional_q4(
     order of Lagrange efficiency |u_i| / median_scale_i (where u = s * r), removing
     >99% of the refusal projection directly inside the 4-bit integer weights.
     """
-    import math
     if not math.isfinite(alpha) or not 0.0 <= alpha <= 2.0:
         raise ValueError("alpha must be finite and in [0, 2]")
     if weight_packed.ndim != 2 or weight_packed.dtype != torch.uint8:
@@ -278,9 +286,7 @@ def dqa_project_fractional_q4(
     if K % group_size != 0:
         raise ValueError(f"K={K} not divisible by group_size={group_size}")
 
-    q = torch.empty((N, K), dtype=torch.int16, device=weight_packed.device)
-    q[:, 0::2] = (weight_packed & 0x0F).to(torch.int16)
-    q[:, 1::2] = ((weight_packed >> 4) & 0x0F).to(torch.int16)
+    q = _unpack_q4(weight_packed).to(torch.int16)
     q_orig = q.clone()
 
     sc_f = weight_scale.float().repeat_interleave(group_size, dim=1)
@@ -346,8 +352,7 @@ def dqa_project_fractional_q4(
                     break
 
     after_proj = float((U_all.T @ W).norm().item())
-    q_u8 = q.to(torch.uint8)
-    packed_new = (q_u8[:, 0::2] | (q_u8[:, 1::2] << 4)).contiguous()
+    packed_new = _pack_q4(q)
     stats = {
         "before_proj_norm": before_proj,
         "after_proj_norm": after_proj,
@@ -356,6 +361,197 @@ def dqa_project_fractional_q4(
         "rel_w_delta": float((W - W_orig).norm().item() / (W_orig.norm().item() + 1e-8)),
     }
     return packed_new, stats
+
+
+def _q4_grid(q_codes: Array, scale: Array, offset: Array) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    q, sc, off = map(torch.as_tensor, (q_codes, scale, offset))
+    if (q.ndim != 2 or not q.numel() or q.is_complex() or q.dtype == torch.bool
+            or (q < 0).any() or (q > 15).any() or (q.is_floating_point() and (q != q.round()).any())):
+        raise ValueError("q_codes must contain unpacked uint4 values [N, K]")
+    if (sc.ndim != 2 or sc.shape != off.shape or sc.shape[0] != q.shape[0]
+            or not sc.shape[1] or q.shape[1] % sc.shape[1] or sc.is_complex() or off.is_complex()
+            or not torch.isfinite(sc).all() or not torch.isfinite(off).all() or (sc <= 0).any()):
+        raise ValueError("expected finite [N, groups] metadata, positive scale and equal-sized groups")
+    return q, sc, off, q.shape[1] // sc.shape[1]
+
+
+def q4_scale_offset_gradients(
+    x: Array, dy: Array, q_codes: Array, scale: Array, offset: Array,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact gradients of Y = X W.T at the supplied metadata, with frozen unpacked codes.
+
+    X [..., K] and dY [..., N] share all batch axes. For FP16 straight-through
+    training, pass the rounded forward values. Accumulate in FP32 or FP64.
+    """
+    q, sc, off, gs = _q4_grid(q_codes, scale, offset)
+    x, dy = torch.as_tensor(x), torch.as_tensor(dy)
+    n, k = q.shape
+    if (not x.ndim or not x.numel() or x.shape[-1] != k or dy.shape != (*x.shape[:-1], n)
+            or not x.is_floating_point() or not dy.is_floating_point()
+            or not torch.isfinite(x).all() or not torch.isfinite(dy).all()):
+        raise ValueError("expected finite floating x [..., K] and dy [..., N]")
+    dtype = torch.float64 if any(t.dtype == torch.float64 for t in (x, dy, sc, off)) else torch.float32
+    dw = dy.reshape(-1, n).to(dtype).T @ x.reshape(-1, k).to(dtype)
+    dw = dw.reshape(n, -1, gs)
+    d_scale = (dw * (q.reshape_as(dw).to(dtype) + off.to(dtype)[..., None])).sum(-1)
+    d_offset = dw.sum(-1) * sc.to(dtype)
+    if not torch.isfinite(d_scale).all() or not torch.isfinite(d_offset).all():
+        raise ValueError("non-finite Q4 metadata gradient")
+    return d_scale, d_offset
+
+
+def q4_scale_offset_reparam(
+    orig_scale: Array, orig_offset: Array, u_scale: Array, u_offset: Array,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Relative scale and additive offset in code units, before FP16 forward/export rounding."""
+    sc, off, us, uo = map(torch.as_tensor, (orig_scale, orig_offset, u_scale, u_offset))
+    if (sc.ndim != 2 or not sc.numel() or not (sc.shape == off.shape == us.shape == uo.shape)
+            or any(t.is_complex() for t in (sc, off, us, uo)) or (sc <= 0).any()):
+        raise ValueError("expected matching metadata and update matrices with positive base scale")
+    dtype = torch.float64 if any(t.dtype == torch.float64 for t in (sc, off, us, uo)) else torch.float32
+    scale = sc.to(dtype) * (1 + us.to(dtype))
+    offset = off.to(dtype) + uo.to(dtype)
+    if not torch.isfinite(scale).all() or not torch.isfinite(offset).all() or (scale <= 0).any():
+        raise ValueError("updated metadata must be finite with positive scale")
+    return scale, offset
+
+
+def _column_basis(b: torch.Tensor) -> torch.Tensor:
+    """Thin QR with a small rank check so unused LoRA channels add no spurious axes."""
+    q, r = torch.linalg.qr(b, mode="reduced")
+    left, sv, _ = torch.linalg.svd(r, full_matrices=False)
+    rank = int((sv > sv[0] * max(b.shape) * torch.finfo(b.dtype).eps).sum())
+    return q if rank == b.shape[1] else q @ left[:, :rank]
+
+
+def _rdqa_correct(
+    base: torch.Tensor, scale: torch.Tensor, gs: int, u: torch.Tensor, rem: torch.Tensor,
+    signal_norm: float, limit: int, sweeps: int, threshold: float,
+) -> torch.Tensor:
+    """Block Gauss-Seidel. Pick at most one winning row per column and direction."""
+    n, k = base.shape
+    rank = u.shape[1]
+    q = base.clone()
+    order = (u.abs() / scale.median(1).values[:, None]).argsort(dim=0, descending=True, stable=True).T
+    norm2 = u.square().sum(1)
+    cols = torch.arange(k, device=q.device)
+    block = 64 if rank >= 16 else 2 * rank
+    tol = min(1e-3, 0.005 * signal_norm / math.sqrt(rank * k))
+    for _ in range(sweeps):
+        before = rem.norm()
+        for start in range(0, n, block):
+            for m in range(rank):
+                ix = order[m, start:start + block]
+                rows = u[ix]
+                sc = scale[ix].repeat_interleave(gs, dim=1)
+                a = rows[:, m, None]
+                sign = torch.where((rem[m] >= 0) == (a >= 0), 1, -1).to(base.dtype)
+                next_q = q[ix] + sign
+                can = (next_q >= 0) & (next_q <= 15) & ((next_q - base[ix]).abs() <= limit)
+                can &= (a != 0) & (rem[m].abs() >= threshold * a.abs() * sc)
+                # A scalar improvement can damage other axes. Require a positive
+                # joint gain, with a margin above the half-step reversal point.
+                score = ((rows @ rem) * sign - threshold * norm2[ix, None] * sc) * sc
+                best, local = score.masked_fill_(~can, 0).max(0)
+                chosen = ix[local]
+                dq = sign[local, cols] * (best > 0)
+                q[chosen, cols] += dq
+                rem.addcmul_(u[chosen].T, dq * sc[local, cols], value=-1)
+            if (start + block) % 64 == 0 and rem.abs().amax() <= tol:
+                return q
+        if rem.norm() >= before * (1 - 1e-6):
+            break
+    return q
+
+
+@torch.no_grad()
+def rdqa_fold_fractional_q4(
+    q_codes: Array, scale: Array, offset: Array, post_norm_gain: Array,
+    lora_a: Array, lora_b: Array, lora_scale: float, blend: float = 0.92,
+    max_lsb_step: int = 1, sweeps: int = 3, threshold: float = 0.55,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Fold blend * lora_scale * B @ A into unpacked [N, K] fractional_q4 codes.
+
+    Supply the effective post-norm gain [N] (already 1 + w for delta norms).
+    Returns HF packed bytes, FP16 scale and offset, and diagnostics measured
+    from those bytes. Each code stays within max_lsb_step of grid-preserving
+    RTNE. Retention is signed in gain-weighted coordinates. Weight error and
+    its component orthogonal to col(B) are measured in raw weight space.
+    """
+    codes, sc, off, gs = _q4_grid(q_codes, scale, offset)
+    n, k = codes.shape
+    gain, a, b = map(torch.as_tensor, (post_norm_gain, lora_a, lora_b))
+    if (k % 2 or gain.shape != (n,) or a.ndim != 2 or a.shape[1] != k
+            or not 0 < a.shape[0] <= n or b.shape != (n, a.shape[0])):
+        raise ValueError("expected even K, gain [N], A [r, K] and B [N, r] with 0 < r <= N")
+    factor = float(blend * lora_scale)
+    if (type(max_lsb_step) is not int or not 1 <= max_lsb_step <= 15
+            or type(sweeps) is not int or sweeps < 0 or not 0.5 <= threshold <= 1
+            or not math.isfinite(factor)):
+        raise ValueError("invalid RDQA settings")
+    if any(t.is_complex() for t in (gain, a, b)):
+        raise ValueError("expected real post-norm gain and LoRA factors")
+    gain, a, b = gain.float(), a.float(), b.float()
+    sc, off = sc.half(), off.half()
+    if (any(not torch.isfinite(t).all() for t in (sc, off, gain, a, b)) or (sc <= 0).any()):
+        raise ValueError("non-finite LoRA inputs or unrepresentable FP16 metadata")
+
+    original = _pack_q4(codes)
+    w = dequantize_fractional_q4(original, sc, off, gs)
+    delta = (b @ a) * factor
+    u = _column_basis(gain[:, None] * b) * gain[:, None]
+
+    # Accumulate diagnostics in FP64. FP32 reductions lose small contributions
+    # when sparse LSB changes and dense sub-bin errors share a large matrix.
+    def norm(t: torch.Tensor) -> float:
+        return float(torch.linalg.vector_norm(t, dtype=torch.float64))
+
+    projected_norm = norm(u.T @ delta)
+    if not math.isfinite(projected_norm):
+        raise ValueError("non-finite projected LoRA update")
+    if projected_norm:
+        rtne, sc, off = quantize_fractional_q4_grid_preserving(w + delta, sc, off, group_size=gs)
+    else:
+        rtne, sc, off = original, sc.clone(), off.clone()
+    base = _unpack_q4(rtne).to(torch.int16)
+    signal_norm = norm(delta)
+    original_norm = max(norm(w), 1e-30)
+    weight_basis = _column_basis(b)
+
+    def measure(packed: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+        change = dequantize_fractional_q4(packed, sc, off, gs) - w
+        error = delta - change
+        rem = u.T @ error
+        retention = 1 - norm(rem) / projected_norm if projected_norm else 1.0
+        orthogonal = error - weight_basis @ (weight_basis.T @ error)
+        return rem, {
+            "retention": retention,
+            "retention_pct": 100 * retention,
+            "err_over_signal": norm(error) / signal_norm if signal_norm else 0.0,
+            "orthogonal_err_over_signal": norm(orthogonal) / signal_norm if signal_norm else 0.0,
+            "rel_w_delta_pct": 100 * norm(change) / original_norm,
+        }
+
+    rem, naive = measure(rtne)
+    packed, result = rtne, naive
+    if projected_norm and sweeps:
+        q = _rdqa_correct(base, sc.float(), gs, u, rem, projected_norm, max_lsb_step, sweeps, threshold)
+        candidate = _pack_q4(q)
+        _, measured = measure(candidate)
+        if measured["retention"] >= naive["retention"]:
+            packed, result = candidate, measured
+    final = _unpack_q4(packed)
+    stats = {
+        "rank": u.shape[1], "projected_delta_norm": projected_norm,
+        "codes_changed_pct": 100 * int((final != codes).sum()) / (n * k),
+        "rdqa_codes_changed_pct": 100 * int((final != base).sum()) / (n * k),
+        "rel_w_delta_pct": result["rel_w_delta_pct"],
+        **{f"rtne_{key}": value for key, value in naive.items()},
+        **{f"rdqa_{key}": value for key, value in result.items()},
+    }
+    if not all(math.isfinite(value) for value in stats.values()):
+        raise ValueError("non-finite RDQA result")
+    return packed, sc, off, stats
 
 
 def apply_output_projection(weight: torch.Tensor, r: torch.Tensor, alpha: float = 1.0) -> torch.Tensor:
@@ -387,7 +583,6 @@ def apply_subspace(weight: torch.Tensor, r_basis: torch.Tensor, alpha: float = 1
 
 
 def apply_mode(weight: torch.Tensor, r: torch.Tensor, mode: Mode, alpha: float = 1.0) -> torch.Tensor:
-    import math
     if not math.isfinite(alpha) or not 0 <= alpha <= 2:
         raise ValueError("alpha must be finite and in [0, 2]")
     if weight.ndim != 2 or not torch.isfinite(weight).all() or not torch.isfinite(r).all():

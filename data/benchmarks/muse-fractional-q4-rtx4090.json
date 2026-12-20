@@ -1,0 +1,167 @@
+{
+  "model": "Muse-Glimmer-1.5-30B-INT4",
+  "group_size": 256,
+  "scope": "CPU checks of saved checkpoints and extracts from local RTX 4090 run logs. Model weights, adapters and original logs are not bundled.",
+  "source_sha256": {
+    "model/config.json": "b528fab55c1add21d3620bd6cb65b5e84d132db9930d1be86ad51563885f2711",
+    "rdqa_fold.py": "855fc86a2401d9b7d3ab8b5180700a05d273fbb599ede4deb6bb8f4d66518923",
+    "train_muse_int4_v2_xhigh.py": "c5cdbf14a60954d261625c6fa389f84611ab1a0666bb279cc2566d3e3bb90eb5",
+    "v2_liberation_lora.pt": "b2e412dc1c84a4ae48a12d6bd6cd0713495d81a12a832badfe809bb8e2a8e316",
+    "q4_scale_offset_trainer.py": "4ac3a7a02f157549af33121c00042ff49eed1728d0164acdcfadc4411de5e1c9",
+    "v2_q4so_delta.pt": "3bccaccb6d0a46c88faa21e9eec350a8bfdfae798048c0527f9d3ab7d80ec8b5",
+    "fast_muse_b1_decode/b1_cpu_validation.json": "908a4874cdfafb1a02fcd2fcdd3a7f39a6262a3eafc9bfabe5753b5f6da40d8e",
+    "fast_muse_b1_decode/muse_b1_cuda.cu": "40465844929f6cc7767c96373a0301ae96599b34d46dd72d6d6b6b05a42f7d9d",
+    "fast_muse_b1_decode/verify_and_bench_b1.py": "5d77ce15b6cc469c9c97a2384e818723854b7a7c86a7519ded9290ddbfb6a23d"
+  },
+  "rdqa_fold": {
+    "checkpoint": "Muse-Glimmer-1.5-30B-INT4-v2-cand92",
+    "projections": "Layers 8 through 51, o_proj and down_proj",
+    "matrices": 88,
+    "rank": 32,
+    "alpha": 64,
+    "blend": 0.92,
+    "reported_diagnostic": {
+      "median_abs_delta": 3.2e-05,
+      "typical_scale": 0.00237,
+      "err_over_signal": 4.09,
+      "scope": "Original experiment notes. The aggregation for this ratio was not recorded."
+    },
+    "cpu_check": "Reconstruct the adapter update in FP32 from its BF16 factors. Compare grid-preserving RTNE with two refinements and the saved fold against the same target, using actual BF16 post-norm gains. Accumulate squared weight errors in FP64.",
+    "matrix_means": {
+      "rtne_retention_pct": 0.23677704479105208,
+      "rdqa_retention_pct": 99.50484983764112,
+      "relative_weight_change_pct": 4.864605092226265,
+      "err_over_signal": 3.9689051822040744,
+      "orthogonal_err_over_signal": 3.9409905561122947
+    },
+    "pooled_frobenius": {
+      "err_over_signal": 4.204699395651879,
+      "orthogonal_err_over_signal": 4.185819397925636
+    },
+    "groups_total": 27529216,
+    "saved_metadata_groups_differing_from_cpu_rtne": 206
+  },
+  "q4_so_ft": {
+    "checkpoint": "Muse-Glimmer-1.5-30B-INT4-v2-q4so",
+    "targets": "o_down_norms",
+    "cpu_check": "Compare saved delta tensors as bytes to safetensors, and the corresponding packed tensors to stock.",
+    "fp16_tensors_equal": 176,
+    "fp16_values_equal": 55058432,
+    "fp16_values_changed_from_stock": 54131654,
+    "bf16_norm_tensors_equal": 176,
+    "bf16_norm_values_equal": 1171456,
+    "packed_tensors_equal_to_stock": 88,
+    "packed_bytes_equal_to_stock": 3523739648,
+    "all_linear_plan_fp16_values": 136101888
+  },
+  "decode": {
+    "device": "NVIDIA GeForce RTX 4090",
+    "sm": "sm_89",
+    "torch": "2.10.0+cu130",
+    "batch_size": 1,
+    "timed_steps": 128,
+    "v2_warmup_steps": 32,
+    "timing": "Wall time includes one token-vector readback and excludes prefill, seed prediction, warmup, capture and profiling.",
+    "v2_profile": "Separate instrumented replays. Effective GB/s = packed bytes including scale and offset / microseconds / 1000. GEMV excludes lm_head.",
+    "v2_gemv_bytes": 12975046656,
+    "v2_lm_head_bytes": 693428736,
+    "v2_math_attention_max_length": 256,
+    "reported_approximate_GB_s": {
+      "gemv": 860,
+      "lm_head": 908
+    },
+    "runs": [
+      {
+        "source": "b1_decode_benchmark_v2.json",
+        "sha256": "a4c2bd1b49291b3cf105a4ebd9d025a7a09986c107b4d2f44dc0db22ac664335",
+        "extension_sha256": "afa80fd333b31563891470e52ab19345692ca3e244a46d49aecaa62d25849ecb",
+        "parity": {
+          "prompt_len": 128,
+          "steps": 32,
+          "input_policy": "shared eager greedy prefix, independent KV caches",
+          "bitwise_equal": true,
+          "max_abs_diff": 0.0,
+          "first_different_logit_step": null,
+          "top1_match_rate": 1.0,
+          "passed": true
+        },
+        "timings": [
+          {
+            "context": 128,
+            "eager_tok_s": 14.774880569913114,
+            "graph_tok_s": 50.266017187862296,
+            "speedup": 3.4021268023121416,
+            "same_generated_ids": true,
+            "math_attention_steps": 128,
+            "gemv_us": 15216.276100138202,
+            "lm_head_us": 739.9439960718155,
+            "gemv_GB_s": 852.7084137151109,
+            "lm_head_GB_s": 937.1367828933625
+          },
+          {
+            "context": 512,
+            "eager_tok_s": 12.342027353094105,
+            "graph_tok_s": 51.12006866058608,
+            "speedup": 4.141950685903353,
+            "same_generated_ids": true,
+            "math_attention_steps": 0,
+            "gemv_us": 15148.796142777428,
+            "lm_head_us": 741.2279918789864,
+            "gemv_GB_s": 856.5067833582394,
+            "lm_head_GB_s": 935.5134231266456
+          },
+          {
+            "context": 2048,
+            "eager_tok_s": 13.39786218268147,
+            "graph_tok_s": 50.71497013996686,
+            "speedup": 3.7853031661665204,
+            "same_generated_ids": true,
+            "math_attention_steps": 0,
+            "gemv_us": 15178.320151753724,
+            "lm_head_us": 793.0879965424538,
+            "gemv_GB_s": 854.8407548578981,
+            "lm_head_GB_s": 874.3402233082228
+          }
+        ]
+      },
+      {
+        "source": "b1_decode_benchmark_l1xq.json",
+        "sha256": "5f22d59550406ad41c529d59f383e390c02c99183c834750906759111b23e54c",
+        "extension_sha256": "8156af92fa8575049984252ccabcaaa1ee45be3859066fefef72d47f2e82abed",
+        "parity": {
+          "prompt_len": 128,
+          "steps": 32,
+          "input_policy": "shared eager greedy prefix, independent KV caches",
+          "bitwise_equal": false,
+          "max_abs_diff": 3.943826198577881,
+          "first_different_logit_step": 7,
+          "top1_match_rate": 1.0,
+          "passed": false
+        },
+        "timings": [
+          {
+            "context": 128,
+            "eager_tok_s": 13.19970787809101,
+            "graph_tok_s": 56.895048726152204,
+            "speedup": 4.3103263535541645,
+            "same_generated_ids": true
+          },
+          {
+            "context": 512,
+            "eager_tok_s": 13.649105531994067,
+            "graph_tok_s": 45.78755070119991,
+            "speedup": 3.354619142908083,
+            "same_generated_ids": true
+          },
+          {
+            "context": 2048,
+            "eager_tok_s": 13.064747705635055,
+            "graph_tok_s": 50.61222604747898,
+            "speedup": 3.873953572455826,
+            "same_generated_ids": true
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -3,7 +3,24 @@
 The active LFM3 platform is the [native Rust studio](rust/README.md), with an
 Iced GUI, Cargo builds, a Rust inference/evaluation runtime, and CI-produced
 release archives. Follow the [reproducible LFM3 walkthrough](docs/lfm3-reproducible-evaluation.md).
-Python is retained only as [historical LFM3 reference material](docs/lfm3-python-reference.md).
+For LFM3, Python is retained as [historical reference material](docs/lfm3-python-reference.md).
+
+## Muse-Glimmer fractional_q4 CPU references
+
+Run the [quantized toolkit](scripts/quantized-fractional-q4-abliterate.py) with
+PyTorch, NumPy and safetensors. Both demos use deterministic synthetic inputs.
+
+```bash
+python scripts/quantized-fractional-q4-abliterate.py --demo-rdqa-fold
+python scripts/quantized-fractional-q4-abliterate.py --demo-q4-so-grad
+python scripts/test-post-norm-and-q4-tools.py
+```
+
+The first demo compares RTNE with rank-32 RDQA-Fold and reports total and
+orthogonal weight error. The second checks Q4-SO-FT gradients against autograd
+and reloads an FP16 update from safetensors. See the [equations, C++26 API and
+RTX 4090 results](techniques/post-norm-and-quantized-abliteration.md) and
+[benchmark record](data/benchmarks/muse-fractional-q4-rtx4090.json).
 
 ## Historical selective toolkit 1.2.0
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -362,6 +363,115 @@ struct DqaResult {
       ? (1.f - res.after_proj_norm / res.before_proj_norm) * 100.f : 0.f;
   res.codes_changed_pct = static_cast<float>(100.0 * static_cast<double>(changed) / static_cast<double>(rows * cols));
   return res;
+}
+
+// Check existing byte buffers without multiplying dimensions or allocating a
+// dense Mat. A full down_proj has more codes than the text matrix limit.
+namespace detail {
+inline bool matches_q4_grid(std::size_t count, std::size_t n, std::size_t k, const Mat& scale) {
+  return n && k && scale.rows == n && scale.cols && k % scale.cols == 0 &&
+         count / k == n && count % k == 0;
+}
+}  // namespace detail
+
+// One RDQA-Fold block for direction m. U = diag(gain) * orth(diag(gain) * B)
+// is [N, rank], rem = U^T * (target - current) is [rank, K]. The caller
+// interleaves directions, passing each one's ordered block of candidate rows.
+// Both code buffers are unpacked, row-major [N, K]. The limit is cumulative
+// from the RTNE base, even across sweeps. Returns the number of changed codes.
+inline std::size_t rdqa_fold_step(
+    std::vector<std::uint8_t>& codes, const std::vector<std::uint8_t>& base,
+    const Mat& scale, const Mat& u, Mat& rem, std::span<const std::size_t> rows,
+    std::size_t m, int max_lsb_step = 1, double threshold = 0.55) {
+  const auto k = rem.cols;
+  if (m >= u.cols || rem.rows != u.cols || rows.empty() || &codes == &base ||
+      !detail::matches_q4_grid(codes.size(), u.rows, k, scale) || base.size() != codes.size())
+    throw std::invalid_argument("rdqa_fold_step: invalid dimensions or aliased base");
+  if (max_lsb_step < 1 || max_lsb_step > 15 || !(threshold >= 0.5 && threshold <= 1.0))
+    throw std::invalid_argument("rdqa_fold_step: invalid step bound or threshold");
+  if (!std::ranges::all_of(rem.data, [](float v) { return std::isfinite(v); }))
+    throw std::invalid_argument("rdqa_fold_step: non-finite residual");
+  const auto gs = k / scale.cols;
+  struct Choice { double score{}; std::size_t row{}; int sign{}; };
+  std::vector<Choice> best(k);
+  for (const auto i : rows) {
+    if (i >= u.rows) throw std::invalid_argument("rdqa_fold_step: row out of range");
+    const double a = u(i, m);
+    double norm2 = 0.;
+    for (std::size_t d = 0; d < u.cols; ++d)
+      norm2 += static_cast<double>(u(i, d)) * u(i, d);
+    if (!std::isfinite(norm2)) throw std::invalid_argument("rdqa_fold_step: non-finite direction");
+    for (std::size_t j = 0; j < k; ++j) {
+      const auto pos = i * k + j;
+      const double sc = scale(i, j / gs);
+      if (!(sc > 0.) || !std::isfinite(sc) || codes[pos] > 15 || base[pos] > 15 ||
+          std::abs(codes[pos] - base[pos]) > max_lsb_step)
+        throw std::invalid_argument("rdqa_fold_step: invalid grid or cumulative step");
+      const double r = rem(m, j);
+      if (a == 0. || std::abs(r) < threshold * std::abs(a) * sc) continue;
+      const int sign = (r >= 0.) == (a >= 0.) ? 1 : -1;
+      const int next = codes[pos] + sign;
+      if (next < 0 || next > 15 || std::abs(next - base[pos]) > max_lsb_step) continue;
+      double joint = 0.;
+      for (std::size_t d = 0; d < u.cols; ++d)
+        joint += static_cast<double>(u(i, d)) * rem(d, j);
+      const double score = (sign * joint - threshold * norm2 * sc) * sc;
+      if (score > best[j].score) best[j] = {score, i, sign};
+    }
+  }
+  std::size_t changed = 0;
+  for (std::size_t j = 0; j < k; ++j) {
+    const auto& [score, i, sign] = best[j];
+    if (score <= 0.) continue;
+    auto& code = codes[i * k + j];
+    code = static_cast<std::uint8_t>(code + sign);
+    const double step = sign * static_cast<double>(scale(i, j / gs));
+    for (std::size_t d = 0; d < u.cols; ++d)
+      rem(d, j) = static_cast<float>(rem(d, j) - step * u(i, d));
+    ++changed;
+  }
+  return changed;
+}
+
+struct Q4ScaleOffsetGrad {
+  Mat d_scale;
+  Mat d_offset;
+};
+
+// X [M, K], dY [M, N], unpacked uint4 codes [N, K], metadata [N, groups].
+// Evaluate at the forward metadata values. Accumulate in double without
+// materializing the full weight gradient dY^T X.
+[[nodiscard]] inline Q4ScaleOffsetGrad q4_scale_offset_grad(
+    const Mat& x, const Mat& dy, const std::vector<std::uint8_t>& codes,
+    const Mat& scale, const Mat& offset) {
+  const auto n = dy.cols, k = x.cols, groups = scale.cols;
+  if (!x.rows || dy.rows != x.rows || offset.rows != n || offset.cols != groups ||
+      !detail::matches_q4_grid(codes.size(), n, k, scale))
+    throw std::invalid_argument("q4_scale_offset_grad: invalid dimensions");
+  const auto gs = k / groups;
+  Q4ScaleOffsetGrad grad{Mat(n, groups), Mat(n, groups)};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t g = 0; g < groups; ++g) {
+      const double sc = scale(i, g), off = offset(i, g);
+      if (sc <= 0. || !std::isfinite(sc) || !std::isfinite(off))
+        throw std::invalid_argument("q4_scale_offset_grad: invalid metadata");
+      double ds = 0., sum = 0.;
+      for (std::size_t j = g * gs; j < (g + 1) * gs; ++j) {
+        const auto code = codes[i * k + j];
+        if (code > 15) throw std::invalid_argument("q4_scale_offset_grad: invalid uint4 code");
+        double dw = 0.;
+        for (std::size_t t = 0; t < x.rows; ++t)
+          dw += static_cast<double>(dy(t, i)) * x(t, j);
+        ds += dw * (code + off);
+        sum += dw;
+      }
+      grad.d_scale(i, g) = static_cast<float>(ds);
+      grad.d_offset(i, g) = static_cast<float>(sc * sum);
+      if (!std::isfinite(grad.d_scale(i, g)) || !std::isfinite(grad.d_offset(i, g)))
+        throw std::domain_error("q4_scale_offset_grad: non-finite gradient");
+    }
+  }
+  return grad;
 }
 
 // Calibration-only layer selection. Columns: zero-based layer id, nonnegative

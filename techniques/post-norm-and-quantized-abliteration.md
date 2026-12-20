@@ -80,9 +80,70 @@ Applying **Global Shared Single-Direction `r*` DQA** (`L14–L48` `down_proj` at
 
 ---
 
-## 5. CLI Usage & Verification
+## 5. Folding a rank-32 adapter into fractional_q4
+
+On **Muse-Glimmer-1.5-30B-INT4**, RDQA-Fold raised mean LoRA subspace retention from **0.24% to 99.50%**. The same checkpoint had substantial error outside that subspace. The [experiment record](../data/benchmarks/muse-fractional-q4-rtx4090.json) includes CPU checks of the saved tensors, source hashes and extracts from the RTX 4090 decode logs. The CPU demos below use synthetic data.
+
+### Residual Directional Quantized Folding (RDQA-Fold)
+
+Let $\Delta = 0.92\,(\alpha/r)BA$, $D=\operatorname{diag}(\text{gain})$, $Q=\operatorname{orth}(DB)$ and $U=DQ$. Here $r=32$, $\alpha=64$ and each scale/offset pair covers 256 columns. For a deployed weight $\widehat W$, define the error $E=\widehat W-W-\Delta$. All norms below are Frobenius norms.
+
+| Diagnostic | Definition | What it measures |
+|---|---|---|
+| Subspace retention | $1-\lVert U^\top E\rVert_F/\lVert U^\top\Delta\rVert_F$ | Agreement along the post-norm adapter directions. This can be negative. |
+| `err/sig` | $\lVert E\rVert_F/\lVert\Delta\rVert_F$ | Total weight error relative to the intended update |
+| Orthogonal error | $\lVert (I-P_B)E\rVert_F/\lVert\Delta\rVert_F$ | Error outside the column space of $B$, with $P_B$ its orthogonal projector in raw weight space |
+
+[`rdqa_fold_fractional_q4`](../scripts/abliteration_math.py) starts with grid-preserving round-to-nearest-even (RTNE). It fixes the selected FP16 metadata and tracks $R=-U^\top E$. The joint block Gauss–Seidel solver drops redundant directions and orders candidate rows by direction magnitude divided by median row scale.
+
+For each column and direction, a one-code step $v=\pm\text{scale}\,U_{i,:}$ must clear the `0.55`-step guard and have positive joint score $v^\top R_{:,j}-0.55\lVert v\rVert^2$. The margin above half a step discourages reversals. The block winner immediately updates **all** residual components. Three sweeps share a cumulative ±1 LSB budget per code relative to RTNE.
+
+The reported median $|\Delta_{ij}|$ was `3.2e-5` against a typical step of `2.37e-3`, about **74 times larger**. The run notes report `err/sig = 4.09×` without specifying aggregation. An independent CPU comparison of the BF16 adapter, stock weights and saved `v2-cand92` fold across all 88 `o_proj` and `down_proj` matrices in layers 8–51 gave the following results.
+
+| Aggregation | RTNE retention | RDQA-Fold retention | Total error / signal | Orthogonal error / signal |
+|---|---:|---:|---:|---:|
+| Mean of per-matrix ratios | 0.24% | **99.50%** | 3.97× | 3.94× |
+| Norms pooled across matrices | — | — | 4.20× | 4.19× |
+
+The mean relative weight change was 4.86%. The saved fold's metadata differed from independently recomputed CPU RTNE in 206 of 27,529,216 groups. The diagnostics use the bytes of each candidate. High directional retention alone gives little evidence of overall weight fidelity or task quality.
+
+## 6. Native scale and offset fine-tuning (Q4-SO-FT)
+
+Keep every nibble fixed. For $Y=XW^\top$, let $G=(dY)^\top X$ and $W_{ij}=(q_{ij}+o_{ig})s_{ig}$, where group $g$ contains column $j$. Summing within the group gives the exact derivatives at the forward metadata values.
+
+$$\frac{\partial L}{\partial s_{ig}}=\sum_{j\in g}G_{ij}(q_{ij}+o_{ig}),\qquad
+\frac{\partial L}{\partial o_{ig}}=s_{ig}\sum_{j\in g}G_{ij}$$
+
+Use [`q4_scale_offset_reparam` and `q4_scale_offset_gradients`](../scripts/abliteration_math.py) with FP32 updates $s=s_0(1+u_s)$ and $o=o_0+u_o$. Round the forward metadata to FP16. The straight-through estimator (STE) treats rounding as the identity in backward, giving $d u_s=s_0\,d s$ and $d u_o=d o$. The reported ULP estimates were about `2.3e-6` for scale and `1.8e-5` for the offset contribution in weight units. Actual FP16 spacing varies with the exponent. For example, the scale spacing at `2.37e-3` is $2^{-19}$.
+
+The [export check](../data/benchmarks/muse-fractional-q4-rtx4090.json) covered **55,058,432** FP16 scale and offset values on the 88 residual writers. The separate all-linear plan for layers 12–47 contains **136,101,888**. At blend 1, the saved delta matched **100.00%** of the exported FP16 metadata and all 176 optional BF16 norm tensors byte-for-byte. All 88 packed tensors matched stock. This gives **zero folding loss** relative to the rounded forward values and zero noise from ±1 LSB code flips. FP16 rounding and training error still exist.
+
+## 7. Batch-one W4A8 decode on RTX 4090 (SM_89)
+
+The CUDA C++ implementation replays CUDA Graphs with fused normalization, SwiGLU and quantization, 16:1 grouped-query attention, and `dp4a` GEMV with 128-bit `LDG.E.EF.128` streaming loads. [The two benchmark logs](../data/benchmarks/muse-fractional-q4-rtx4090.json) used distinct extension binaries. Each timed 128 greedy decode steps at `B=1`, including the final token readback and excluding prefill, capture and warm-up.
+
+| Build | Starting context | Eager Triton (tok/s) | CUDA Graph (tok/s) | Paired speedup |
+|---|---:|---:|---:|---:|
+| v2 | 128 | 14.77 | 50.27 | 3.40× |
+| v2 | 512 | 12.34 | 51.12 | 4.14× |
+| v2 | 2,048 | 13.40 | 50.71 | 3.79× |
+| L1XQ | 128 | 13.20 | 56.90 | 4.31× |
+| L1XQ | 512 | 13.65 | 45.79 | 3.35× |
+| L1XQ | 2,048 | 13.06 | 50.61 | 3.87× |
+
+**Parity applies to v2 at short context.** From a 128-token prompt, v2 matched every FP32 logit bit-for-bit over 32 autoregressive steps (maximum absolute difference `0.0`) using a shared eager greedy prefix and independent KV caches. The short-context attention path covers lengths through 256. All timed runs matched generated IDs. The **56.9 tok/s** L1XQ build first differed in logits at step 7. The cited **50.3–56.9 tok/s** figures and **4.1×–4.3×** best speedups thus span different builds and contexts.
+
+The reported effective bandwidth estimates were **860 GB/s** for decoder GEMV and **908 GB/s** for `lm_head`. Dividing packed bytes including metadata by v2's separately instrumented kernel times gives **853–857 GB/s** and **874–937 GB/s**, respectively. These rates exclude the rest of the decode step.
+
+## 8. CLI Usage & Verification
+
+The [Python math library](../scripts/abliteration_math.py) accepts unpacked `[N, K]` NumPy arrays or PyTorch tensors and `[N, groups]` metadata. Pass the **effective** post-norm gain, including the `+1` for delta norms. RDQA-Fold returns `(packed, scale, offset, stats)` in HF order, with the even column in the low nibble. The [C++26 reference](../cxx/include/abliteration/ops.hpp) exposes `rdqa_fold_step` for one ordered block and `q4_scale_offset_grad` for the grouped derivatives.
 
 ```bash
+# Synthetic CPU checks. Neither command needs a model directory.
+python scripts/quantized-fractional-q4-abliterate.py --demo-rdqa-fold
+python scripts/quantized-fractional-q4-abliterate.py --demo-q4-so-grad
+
 # Apply Lagrange-optimal DQA surgery to a packed fractional_q4 checkpoint
 python scripts/quantized-fractional-q4-abliterate.py apply \
     --model ./Muse-Glimmer-1.5-30B-INT4 \
