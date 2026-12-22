@@ -1,0 +1,161 @@
+"""Tensor sizes and candidate algebra, independent of CUDA and the DLL."""
+from operator import index
+from typing import Iterable
+
+import torch
+
+DIM, FFN, VOCAB, WINDOW = 6656, 19968, 202048, 2048
+TAPS = (17, 34, 51)
+DFLASH2_TAPS = (0, 12, 24, 36, 48)
+LAYERS = 52
+STAGE = 16
+MAX_POSITION = 1048576
+NATIVE_M = (1, 2, 4, 6, 8, 12, 16)
+SUPPORTED_M = tuple(range(1, STAGE + 1))
+GIB = 1 << 30
+
+
+def native_rows(m):
+    if m not in SUPPORTED_M:
+        raise ValueError("Expected M in 1..16")
+    return next(n for n in NATIVE_M if m <= n)
+
+
+def cache_layout(n):
+    if not 1 <= n <= MAX_POSITION:
+        raise ValueError("Capacity outside the model position range")
+    ring = (39, 2, WINDOW + STAGE, 128), torch.bfloat16
+    codes = (13, 2, n + STAGE, 64), torch.uint8
+    meta = (13, 2, n + STAGE, 8), torch.float16
+    return (ring, ring), (codes, meta, codes, meta)
+
+
+def storage(n, rows=16, num_taps=len(TAPS)):
+    """Live tensor payload. Excludes allocator rounding, graphs, driver and transient memory."""
+    from math import prod
+
+    def count(entries):
+        return sum(prod(shape) * dtype.itemsize for shape, dtype in entries)
+
+    num_taps = index(num_taps)
+    if not 1 <= num_taps <= LAYERS:
+        raise ValueError(f"Expected 1..{LAYERS} taps")
+    ring, packed = map(count, cache_layout(n))
+    # 64 FP32 frequencies, 209 FP32 norms and 210 packed matrices with
+    # 128 bytes of weights and two FP16 parameters per group of 256.
+    matrix_elements = 2 * VOCAB * DIM + LAYERS * DIM * (8704 + 4096 + 3 * FFN)
+    model = matrix_elements // 256 * 132 + 4 * (64 + (1 + 4 * LAYERS) * DIM)
+    r = native_rows(rows)
+    arena = r * max(VOCAB * 6, 32 * 128 * 132 * 4)
+    scratch = (arena + 4 + r * (8 + 2 + 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 8192)
+                                + FFN + 2 + 4 * (FFN // 256)))
+    return dict(model_bytes=model, swa_bytes=ring, global_bytes=packed, kv_bytes=ring + packed,
+                scratch_bytes=scratch, persistent_bytes=model + ring + packed + scratch)
+
+
+def pack_q4(x):
+    """Canonical low-even/high-odd diagnostic encoder, four scales then four offsets."""
+    if x.size(-1) != 128:
+        raise ValueError("KV head width must be 128")
+    rows = x.float().unflatten(-1, (4, 32))
+    lo, hi = torch.aminmax(rows, dim=-1)
+    span = torch.where(hi > lo, hi - lo, hi.abs())
+    sc = (span * (1.0 / 15.0)).clamp_min(2.0 ** -24).half()
+    off = (lo / sc.float()).half()
+    q = (rows / sc.float()[..., None] - off.float()[..., None]).round().clamp(0, 15)
+    q = q.flatten(-2).byte()
+    return q[..., ::2] | (q[..., 1::2] << 4), torch.cat((sc, off), dim=-1)
+
+
+def unpack_q4(codes, meta, dtype=torch.bfloat16):
+    sc, off = meta.float().chunk(2, dim=-1)
+    q = torch.stack((codes & 15, codes >> 4), -1).reshape(*codes.shape[:-1], 4, 32)
+    return ((q.float() + off[..., None]) * sc[..., None]).flatten(-2).to(dtype)
+
+
+# Same pending-token contract and path validation as fast_muse_spec_decode.
+def tree_layout(parents: Iterable[int]) -> tuple[list[int], list[int]]:
+    """Return uint16 ancestor masks and logical depths. The root's parent is -1.
+
+    Node order is arbitrary. A legal tree has one root and no cycles.
+    """
+    parents = tuple(map(index, parents))
+    m = len(parents)
+    if not 1 <= m <= 16 or parents.count(-1) != 1:
+        raise ValueError("Expected one root and 1..16 nodes")
+    masks = []
+    for i in range(m):
+        bits = 0
+        while i != -1:
+            if not 0 <= i < m or bits & (1 << i):
+                raise ValueError("Invalid parent or cycle")
+            bits |= 1 << i
+            i = parents[i]
+        masks.append(bits)
+    return masks, [b.bit_count() - 1 for b in masks]
+
+
+def linear_layout(m: int) -> tuple[list[int], list[int]]:
+    return tree_layout(range(-1, index(m) - 1))
+
+
+def _validate_layout(masks, depths):
+    m = len(masks)
+    parents = []
+    for i, bits in enumerate(masks):
+        if not 0 < bits < (1 << m) or not bits & (1 << i):
+            raise ValueError("Invalid self or ancestor bits")
+        others = bits ^ (1 << i)
+        parents.append(masks.index(others) if others else -1)
+    if tree_layout(parents) != (masks, depths):
+        raise ValueError("Invalid ancestor masks or logical depths")
+    return tuple(masks)
+
+
+class NgramSpeculator:
+    """Incremental longest 5/4/3-gram lookup over the prompt and all channels.
+
+    Index only occurrences with a known successor. A proposal never changes
+    history. Extend once with the prefill prediction and then with each actual
+    greedy output, including the correction or bonus token.
+    """
+
+    def __init__(self, prompt_ids: Iterable[int] = (), k: int = 5):
+        self.k = index(k)
+        if self.k < 0:
+            raise ValueError("k must be nonnegative")
+        self.history: list[int] = []
+        self._next: dict[tuple[int, ...], int] = {}
+        self.extend(prompt_ids)
+
+    def extend(self, tokens: Iterable[int]) -> None:
+        h = self.history
+        for token in tokens:
+            token = index(token)
+            end = len(h)
+            for n in (3, 4, 5):
+                if end >= n:
+                    self._next[tuple(h[-n:])] = end
+            h.append(token)
+
+    def propose(self, k: int | None = None) -> list[int]:
+        k = self.k if k is None else index(k)
+        if k < 0:
+            raise ValueError("k must be nonnegative")
+        h = self.history
+        for n in (5, 4, 3):
+            if len(h) >= n:
+                start = self._next.get(tuple(h[-n:]))
+                if start is not None:
+                    return h[start:start + k]
+        return []
+
+
+def accepted_predictions(draft: list[int], predictions: list[int]) -> list[int]:
+    """One output per consumed input, ending in a correction or a bonus."""
+    if len(predictions) != 1 + len(draft):
+        raise ValueError("Expected one prediction per input including the seed")
+    for i, token in enumerate(draft):
+        if predictions[i] != token:
+            return predictions[:i + 1]
+    return predictions

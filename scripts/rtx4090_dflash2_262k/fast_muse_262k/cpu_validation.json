@@ -1,0 +1,224 @@
+{
+  "bf16_fragment_layout": {
+    "lanes": 32,
+    "heads": 16,
+    "widths": [
+      32,
+      32
+    ],
+    "global_heads_per_warp": 8,
+    "exact": true
+  },
+  "prefixes_checked": 262145,
+  "torch.bfloat16": {
+    "elements": 1048576,
+    "max_abs_diff": 0.0,
+    "bitwise_equal": true
+  },
+  "torch.float32": {
+    "elements": 1048576,
+    "max_abs_diff": 0.0,
+    "bitwise_equal": true
+  },
+  "cpu_global_long_sdpa_max_abs_diff": {
+    "4096": 0.00014499574899673462,
+    "262144": 1.7032958567142487e-05
+  },
+  "tf32_fragment_layout": {
+    "lanes": 32,
+    "heads": 8,
+    "tokens": 32,
+    "dims": 128,
+    "max_abs_diff": 0.0,
+    "exact": true
+  },
+  "262144": {
+    "model_bytes": 14367468800,
+    "swa_bytes": 82427904,
+    "global_bytes": 1090585600,
+    "kv_bytes": 1173013504,
+    "scratch_bytes": 37319940,
+    "persistent_bytes": 15577802244,
+    "persistent_gib": 14.507958892732859
+  },
+  "524288": {
+    "model_bytes": 14367468800,
+    "swa_bytes": 82427904,
+    "global_bytes": 2181104640,
+    "kv_bytes": 2263532544,
+    "scratch_bytes": 37319940,
+    "persistent_bytes": 16668321284,
+    "persistent_gib": 15.523583892732859
+  },
+  "cpu_split_order": {
+    "layouts": [
+      "linear",
+      "tree"
+    ],
+    "m": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "rows": 8976,
+    "mismatches": 0
+  },
+  "cpu_bf16_vs_serial": {
+    "prefix": 2045,
+    "packed_prefixes": [
+      2045,
+      4093
+    ],
+    "m": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "elements": {
+      "swa": 557056,
+      "packed": 1114112
+    },
+    "layouts": [
+      "linear",
+      "tree"
+    ],
+    "bit_mismatches": 0
+  },
+  "binary_sha256": "e479129b7a1e0cbd192dfe0d5305ce555cb852a3d5babe51e86b73a6b3b0d9fe",
+  "kernel_count": 73,
+  "offline_triton_attention": {
+    "swa": {
+      "registers": 125,
+      "shared": 28800,
+      "spill_stores": 0,
+      "spill_loads": 0
+    },
+    "packed": {
+      "registers": 128,
+      "shared": 28800,
+      "spill_stores": 0,
+      "spill_loads": 0
+    }
+  },
+  "dflash2_scratch_bytes": 37745924,
+  "dflash2_tail": {
+    "prompt": 524288,
+    "start": 522240,
+    "shape": [
+      2048,
+      5,
+      6656
+    ],
+    "bytes": 136314880
+  },
+  "cpu_bf16_attention_vs_sdpa": [
+    {
+      "kind": "isolated_swa_ring",
+      "ctx": 128,
+      "m": 12,
+      "reference": "fp32_math_sdpa",
+      "value_range": [
+        -1,
+        1
+      ],
+      "limit": 0.002,
+      "max_abs_diff": 0.001077204942703247,
+      "passed": true
+    },
+    {
+      "kind": "isolated_global_q4",
+      "ctx": 128,
+      "m": 12,
+      "reference": "fp32_math_sdpa",
+      "value_range": [
+        -1,
+        1
+      ],
+      "limit": 0.002,
+      "max_abs_diff": 0.0010866820812225342,
+      "passed": true
+    },
+    {
+      "kind": "isolated_swa_ring",
+      "ctx": 2200,
+      "m": 12,
+      "reference": "fp32_math_sdpa",
+      "value_range": [
+        -1,
+        1
+      ],
+      "limit": 0.002,
+      "max_abs_diff": 0.0002656206488609314,
+      "passed": true
+    },
+    {
+      "kind": "isolated_global_q4",
+      "ctx": 2200,
+      "m": 12,
+      "reference": "fp32_math_sdpa",
+      "value_range": [
+        -1,
+        1
+      ],
+      "limit": 0.002,
+      "max_abs_diff": 0.0002669394016265869,
+      "passed": true
+    },
+    {
+      "kind": "isolated_swa_ring",
+      "ctx": 4093,
+      "m": 12,
+      "reference": "fp32_math_sdpa",
+      "value_range": [
+        -1,
+        1
+      ],
+      "limit": 0.002,
+      "max_abs_diff": 0.0002936124801635742,
+      "passed": true
+    },
+    {
+      "kind": "isolated_global_q4",
+      "ctx": 4093,
+      "m": 12,
+      "reference": "fp32_math_sdpa",
+      "value_range": [
+        -1,
+        1
+      ],
+      "limit": 0.002,
+      "max_abs_diff": 0.00020836293697357178,
+      "passed": true
+    }
+  ],
+  "tests_run": 30,
+  "cuda_visible_devices": "-1",
+  "torch_cuda_initialized": false,
+  "passed": true
+}

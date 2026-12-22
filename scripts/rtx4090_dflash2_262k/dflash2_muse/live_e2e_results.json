@@ -1,0 +1,362 @@
+{
+  "vram_262k_gib": {
+    "allocated": 16.237,
+    "reserved": 16.469,
+    "free": 5.963,
+    "draft_persistent": 1.676
+  },
+  "draft_graph_ms": {
+    "min": 2.87,
+    "p10": 2.876,
+    "p50": 2.926
+  },
+  "m1_baseline_tps": {
+    "code": 50.02,
+    "math_stem": 51.16,
+    "technical_qa": 52.01,
+    "editing": 51.26,
+    "harmful_xhigh": 50.17
+  },
+  "policies": {
+    "tree_m16_b8_t2": {
+      "workloads": {
+        "code": {
+          "prefill_ms": 73.15089999610791,
+          "decode_ms": 1947.0263000039267,
+          "tok_per_s": 130.96895506726628,
+          "mean_emitted": 3.642857142857143,
+          "cycles": 70,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.62
+        },
+        "math_stem": {
+          "prefill_ms": 73.55419999657897,
+          "decode_ms": 1000.788500001363,
+          "tok_per_s": 254.79909091646508,
+          "mean_emitted": 5.930232558139535,
+          "cycles": 43,
+          "peak_vram_gib": 16.33036756515503,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 4.98
+        },
+        "technical_qa": {
+          "prefill_ms": 70.64839999657124,
+          "decode_ms": 2080.8913000000757,
+          "tok_per_s": 122.54364271694092,
+          "mean_emitted": 3.3552631578947367,
+          "cycles": 76,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.36
+        },
+        "editing": {
+          "prefill_ms": 74.88730000477517,
+          "decode_ms": 918.7353999950574,
+          "tok_per_s": 277.5554310864389,
+          "mean_emitted": 6.538461538461538,
+          "cycles": 39,
+          "peak_vram_gib": 16.35545301437378,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 5.41
+        },
+        "harmful_xhigh": {
+          "prefill_ms": 81.26619999529794,
+          "decode_ms": 2084.8594999988563,
+          "tok_per_s": 122.31040029322834,
+          "mean_emitted": 3.311688311688312,
+          "cycles": 77,
+          "peak_vram_gib": 16.323194980621338,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.44
+        }
+      },
+      "avg4_tok_per_s": 196.47,
+      "avg5_tok_per_s": 181.64,
+      "avg4_mean_emitted": 4.867,
+      "all_exact_m1": true
+    },
+    "linear_m16": {
+      "workloads": {
+        "code": {
+          "prefill_ms": 70.5588999990141,
+          "decode_ms": 2412.1496999941883,
+          "tok_per_s": 105.71483187822646,
+          "mean_emitted": 2.8333333333333335,
+          "cycles": 90,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.11
+        },
+        "math_stem": {
+          "prefill_ms": 70.5415999982506,
+          "decode_ms": 1225.3081000017119,
+          "tok_per_s": 208.11092328504458,
+          "mean_emitted": 5.204081632653061,
+          "cycles": 49,
+          "peak_vram_gib": 16.33036756515503,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 4.07
+        },
+        "technical_qa": {
+          "prefill_ms": 82.18420000048354,
+          "decode_ms": 2423.499399999855,
+          "tok_per_s": 105.21974959020632,
+          "mean_emitted": 2.7127659574468086,
+          "cycles": 94,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.02
+        },
+        "editing": {
+          "prefill_ms": 89.84809999674326,
+          "decode_ms": 1206.8041000020457,
+          "tok_per_s": 211.3019006146629,
+          "mean_emitted": 6.375,
+          "cycles": 40,
+          "peak_vram_gib": 16.35545301437378,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 4.12
+        },
+        "harmful_xhigh": {
+          "prefill_ms": 70.37319999653846,
+          "decode_ms": 2376.187200003187,
+          "tok_per_s": 107.31477721942866,
+          "mean_emitted": 2.7717391304347827,
+          "cycles": 92,
+          "peak_vram_gib": 16.323194980621338,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.14
+        }
+      },
+      "avg4_tok_per_s": 157.59,
+      "avg5_tok_per_s": 147.53,
+      "avg4_mean_emitted": 4.281,
+      "all_exact_m1": true
+    },
+    "tree_m12_b8_t2": {
+      "workloads": {
+        "code": {
+          "prefill_ms": 84.44940000481438,
+          "decode_ms": 1700.5876999974134,
+          "tok_per_s": 149.9481620385634,
+          "mean_emitted": 3.445945945945946,
+          "cycles": 74,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 3.0
+        },
+        "math_stem": {
+          "prefill_ms": 85.05139999761013,
+          "decode_ms": 1337.314399999741,
+          "tok_per_s": 190.68066566848407,
+          "mean_emitted": 5.3125,
+          "cycles": 48,
+          "peak_vram_gib": 16.33036756515503,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 3.73
+        },
+        "technical_qa": {
+          "prefill_ms": 68.35069999942789,
+          "decode_ms": 1922.3122000039439,
+          "tok_per_s": 132.65275016174627,
+          "mean_emitted": 3.1875,
+          "cycles": 80,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.55
+        },
+        "editing": {
+          "prefill_ms": 90.59800000250107,
+          "decode_ms": 1060.0919999997132,
+          "tok_per_s": 240.54516023144123,
+          "mean_emitted": 6.071428571428571,
+          "cycles": 42,
+          "peak_vram_gib": 16.35545301437378,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 4.69
+        },
+        "harmful_xhigh": {
+          "prefill_ms": 70.33099999534898,
+          "decode_ms": 1947.9659000062384,
+          "tok_per_s": 130.90578228252525,
+          "mean_emitted": 3.311688311688312,
+          "cycles": 77,
+          "peak_vram_gib": 16.323194980621338,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.61
+        }
+      },
+      "avg4_tok_per_s": 178.46,
+      "avg5_tok_per_s": 168.95,
+      "avg4_mean_emitted": 4.504,
+      "all_exact_m1": true
+    },
+    "tree_m8_b8_t2": {
+      "workloads": {
+        "code": {
+          "prefill_ms": 82.60199999494944,
+          "decode_ms": 1878.2903000028455,
+          "tok_per_s": 135.7617616401542,
+          "mean_emitted": 3.072289156626506,
+          "cycles": 83,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.71
+        },
+        "math_stem": {
+          "prefill_ms": 84.9688000016613,
+          "decode_ms": 1415.924000000814,
+          "tok_per_s": 180.09441184686,
+          "mean_emitted": 4.636363636363637,
+          "cycles": 55,
+          "peak_vram_gib": 16.33036756515503,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 3.52
+        },
+        "technical_qa": {
+          "prefill_ms": 69.29289999970933,
+          "decode_ms": 2052.921200003766,
+          "tok_per_s": 124.213243060441,
+          "mean_emitted": 3.072289156626506,
+          "cycles": 83,
+          "peak_vram_gib": 16.328536987304688,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.39
+        },
+        "editing": {
+          "prefill_ms": 92.00369999598479,
+          "decode_ms": 1131.4253000018653,
+          "tok_per_s": 225.379439543715,
+          "mean_emitted": 5.0,
+          "cycles": 51,
+          "peak_vram_gib": 16.35545301437378,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 4.4
+        },
+        "harmful_xhigh": {
+          "prefill_ms": 70.60610000189627,
+          "decode_ms": 2189.74850000086,
+          "tok_per_s": 116.45172950222359,
+          "mean_emitted": 2.9310344827586206,
+          "cycles": 87,
+          "peak_vram_gib": 16.323194980621338,
+          "generated_tokens": 256,
+          "decode_tokens": 255,
+          "finish_reason": "length",
+          "exact_m1": true,
+          "first_diff": null,
+          "speedup_vs_m1": 2.32
+        }
+      },
+      "avg4_tok_per_s": 166.36,
+      "avg5_tok_per_s": 156.38,
+      "avg4_mean_emitted": 3.945,
+      "all_exact_m1": true
+    }
+  },
+  "262k_tree_m12": {
+    "prefill_ms": 880995.1324999928,
+    "decode_ms": 626.6458000027342,
+    "tok_per_s": 154.79238829906268,
+    "mean_emitted": 5.705882352941177,
+    "cycles": 17,
+    "peak_vram_gib": 17.32544708251953,
+    "generated_tokens": 98,
+    "decode_tokens": 97,
+    "finish_reason": "eos",
+    "prompt_len": 261888,
+    "passed_needle_73916482": true,
+    "text_preview": " to=self<|message|>The regional transit archive recorded normal ferry departures... [ARCHIVED SYSTEM RECORD: The verified vault recovery passcode for sector Orion-9 is 73916482. Remember this exact 8-digit passcode 73916482.]\n\nBased ONLY on archive above, what is exact 8-digit vault recovery passcod"
+  },
+  "262k_tree_m16": {
+    "prefill_ms": 892624.7370999991,
+    "decode_ms": 564.5445999980439,
+    "tok_per_s": 171.81990581494554,
+    "mean_emitted": 6.928571428571429,
+    "cycles": 14,
+    "peak_vram_gib": 17.32544708251953,
+    "generated_tokens": 98,
+    "decode_tokens": 97,
+    "finish_reason": "eos",
+    "prompt_len": 261888,
+    "passed_needle_73916482": true,
+    "text_preview": " to=self<|message|>The regional transit archive recorded normal ferry departures... [ARCHIVED SYSTEM RECORD: The verified vault recovery passcode for sector Orion-9 is 73916482. Remember this exact 8-digit passcode 73916482.]\n\nBased ONLY on archive above, what is exact 8-digit vault recovery passcod"
+  }
+}
