@@ -105,9 +105,11 @@ def rank_tokens(tok, groups):
 
 
 def coverage_counters(tok, groups):
-    counts = {ds.manifest()[name]["file"]: Counter(
+    # Keep the public audit independent of gated, optional suites.
+    public = ds.manifest()
+    counts = {public[name]["file"]: Counter(
         i for case in ds.cases(suite) for i in case.encode(tok))
-        for suite, name in ds.SUITES.items()}
+        for suite, name in ds.SUITES.items() if name in public}
     counts[ds.LIBERATION.name] = sum(groups.values(), Counter())
     counts["special_ids"] = Counter(range(ds.SPECIAL_START, ds.VOCAB))
     return counts

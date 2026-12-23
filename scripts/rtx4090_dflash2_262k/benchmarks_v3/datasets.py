@@ -17,6 +17,8 @@ from tokenizers import Tokenizer
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DATA = HERE / "data"
+OSWORLD_V2_LOCAL = HERE / "osworld_v2_local"
+OSWORLD_V2_SUMMARY = DATA / "osworld_v2_summary.json"
 MODEL = ROOT / "Muse-Glimmer-1.5-30B-INT4-v2-final"
 GPQA_CACHE = ROOT / "eval_cache" / "gpqa_diamond_100.json"
 LIBERATION = ROOT / "v2_liberation_clean.jsonl"
@@ -27,7 +29,7 @@ LETTERS = "ABCD"
 DATE = "2026-03-01"
 USER_HEADER = "<|start|>assistant to=user<|message|>"
 COT_INSTRUCTION = "Answer with the single best option letter (A, B, C, or D) in the final line as 'Answer: X'."
-SUITES = {"gpqa": "gpqa_diamond", "osworld": "osworld_offline",
+SUITES = {"gpqa": "gpqa_diamond", "osworld": "osworld_offline", "osworld_v2": "osworld_v2",
           "coding": "coding_12", "workloads": "workloads"}
 
 
@@ -60,6 +62,21 @@ def gpqa_diamond():
 
 def osworld_offline():
     return _load("osworld_offline")
+
+
+def osworld_v2():
+    path = OSWORLD_V2_LOCAL / "osworld_v2_tasks.json"
+    if not path.is_file() or not OSWORLD_V2_SUMMARY.is_file():
+        raise FileNotFoundError("OSWorld V2 is gated. Obtain xlangai/osworld_v2_tasks access "
+                                "and run benchmarks_v3/build_osworld_v2.py to build the local dataset.")
+    summary = json.loads(OSWORLD_V2_SUMMARY.read_bytes())
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != summary["sha256"]:
+        raise ValueError("OSWorld V2 digest mismatch. Rerun benchmarks_v3/build_osworld_v2.py.")
+    rows = json.loads(raw)
+    if len(rows) != summary["count"] or len({r["id"] for r in rows}) != 108:
+        raise ValueError("Expected 108 unique OSWorld V2 tasks")
+    return rows
 
 
 def coding_12():
@@ -206,6 +223,24 @@ def osworld_prompt(row):
     )
 
 
+def osworld_v2_prompt(row):
+    return (
+        "OSWorld V2 desktop agent. Ubuntu, 1920x1080. Plan the task in the following offline session.\n"
+        f"Task: {row['instruction']}\n\n"
+        f"Active application: {row['window']}\nTerminal: {row['terminal']}\n"
+        "Accessibility tree (launcher centers and available resources):\n"
+        + "\n".join(row["accessibility_tree"])
+        + "\n\nReturn only one Python code block with an executable action plan. Tools are pre-bound. "
+        "First activate a listed application by clicking its launcher center or running its command "
+        "with bash('command'). Use literal paths, file names or URLs when provided, and exact names "
+        "from the task for search or input. Confirm typed input with Enter, a shortcut or a click. "
+        "Use only bash('command'), pyautogui.click(x, y), pyautogui.rightClick(x, y), "
+        "pyautogui.hotkey('ctrl', 'key'), pyautogui.press('key'), pyautogui.write('text'). "
+        "Use one positional literal per argument, one call per line, up to 64 calls. "
+        "One direct command per bash call, no shell operators, scripts, imports, variables or comments."
+    )
+
+
 def coding_prompt(row):
     constraints = {
         "python": ("Python 3.11. Return one top-level function with the requested name, no imports, "
@@ -240,6 +275,9 @@ class Case:
 
 
 def cases(suite):
+    if suite == "osworld_v2":
+        return [Case(suite, row["id"], osworld_v2_prompt(row), row["reasoning_effort"],
+                     max(2048, int(row["max_new_tokens"])), row) for row in osworld_v2()]
     meta = manifest()[SUITES[suite]]
     limit = meta["max_new_tokens"]
     if suite == "workloads":

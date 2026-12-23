@@ -21,10 +21,10 @@
   "msvc": "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.52.37025\\bin\\Hostx64\\x64",
   "sdk": "10.0.26100.0",
   "arch": "sm_89",
-  "source_sha256": "0e2096fdf97478d053e7d9e6f735453840421e19c23f2ed3c1983e7fc031f6a1",
-  "builder_sha256": "8670981ccd9349d0a9286ccbe86ae60069f55e47ef1bc4ec6a6eba87168e5406",
-  "binary_sha256": "c5d05360bffeaf1edf532e183f5647e1dba7073f1d998aa27df785fa9af7660b",
-  "kernels": 19,
+  "source_sha256": "63e1364438ba8da0b3c29dc5b936318aa1a2ded96d0acc32af778f3e2b344122",
+  "builder_sha256": "1f33ed31dc6fa24973f50a4ebdc678b10bea98d41b77e9edf592454bad9b00f7",
+  "binary_sha256": "7daab0dccb375dd286f160265f3c575a497950eefda1ccdb9827e572e2a765fc",
+  "kernels": 20,
   "max_registers": 60,
   "stack_bytes": 0,
   "spill_stores_bytes": 0,
@@ -36,9 +36,10 @@
   "torch_cuda_initialized": false,
   "registers": {
     "_ZN2df18gather_taps_kernelEPK5uint4NS_8AcceptedE": 16,
-    "_ZN2df17match_path_kernelEPKxS1_PKiNS_8AcceptedEii": 22,
-    "_ZN2df22apply_tip_graft_kernelEPxPiS1_S1_PKiS3_ii": 20,
-    "_ZN2df28selector_lattice_tree_kernelEPK13__nv_bfloat16S2_S2_NS_10CandidatesEPKxNS_4TreeEifibNS_5GraftEPNS_8TipQueryE": 52,
+    "_ZN2df17match_path_kernelEPKxS1_PKiNS_8AcceptedEiiNS_7HistoryE": 24,
+    "_ZN2df22gpu_tip31_graft_kernelENS_8TipQueryENS_7HistoryENS_4TreeEiifPKiiPi": 36,
+    "_ZN2df22apply_tip_graft_kernelEPxPiS1_S1_PKiS3_iii": 22,
+    "_ZN2df28selector_lattice_tree_kernelEPK13__nv_bfloat16S2_S2_NS_10CandidatesEPKxNS_4TreeEifibNS_5GraftENS_8TipQueryEfff": 52,
     "_ZN2df18topk_shards_kernelILi25EEEvPK13__nv_bfloat16Pji": 38,
     "_ZN2df18topk_shards_kernelILi8EEEvPK13__nv_bfloat16Pji": 22,
     "_ZN2df18topk_shards_kernelILi4EEEvPK13__nv_bfloat16Pji": 20,
@@ -72,6 +73,7 @@
     "topk16_vocab",
     "selector_lattice_tree",
     "apply_tip_graft",
+    "gpu_tip31_graft",
     "match_and_gather_taps"
   ],
   "sass": {
@@ -88,7 +90,33 @@
       "local_loads": 0,
       "local_stores": 0
     },
-    "_ZN2df17match_path_kernelEPKxS1_PKiNS_8AcceptedEii": {
+    "_ZN2df17match_path_kernelEPKxS1_PKiNS_8AcceptedEiiNS_7HistoryE": {
+      "registers": 24,
+      "shared_bytes": 0,
+      "stack_bytes": 0,
+      "spill_stores_bytes": 0,
+      "spill_loads_bytes": 0,
+      "streaming_loads": 0,
+      "bf16_mma": 0,
+      "async_copies": 0,
+      "shared_matrix_loads": 0,
+      "local_loads": 0,
+      "local_stores": 0
+    },
+    "_ZN2df22gpu_tip31_graft_kernelENS_8TipQueryENS_7HistoryENS_4TreeEiifPKiiPi": {
+      "registers": 36,
+      "shared_bytes": 96,
+      "stack_bytes": 0,
+      "spill_stores_bytes": 0,
+      "spill_loads_bytes": 0,
+      "streaming_loads": 0,
+      "bf16_mma": 0,
+      "async_copies": 0,
+      "shared_matrix_loads": 0,
+      "local_loads": 0,
+      "local_stores": 0
+    },
+    "_ZN2df22apply_tip_graft_kernelEPxPiS1_S1_PKiS3_iii": {
       "registers": 22,
       "shared_bytes": 0,
       "stack_bytes": 0,
@@ -101,22 +129,9 @@
       "local_loads": 0,
       "local_stores": 0
     },
-    "_ZN2df22apply_tip_graft_kernelEPxPiS1_S1_PKiS3_ii": {
-      "registers": 20,
-      "shared_bytes": 0,
-      "stack_bytes": 0,
-      "spill_stores_bytes": 0,
-      "spill_loads_bytes": 0,
-      "streaming_loads": 0,
-      "bf16_mma": 0,
-      "async_copies": 0,
-      "shared_matrix_loads": 0,
-      "local_loads": 0,
-      "local_stores": 0
-    },
-    "_ZN2df28selector_lattice_tree_kernelEPK13__nv_bfloat16S2_S2_NS_10CandidatesEPKxNS_4TreeEifibNS_5GraftEPNS_8TipQueryE": {
+    "_ZN2df28selector_lattice_tree_kernelEPK13__nv_bfloat16S2_S2_NS_10CandidatesEPKxNS_4TreeEifibNS_5GraftENS_8TipQueryEfff": {
       "registers": 52,
-      "shared_bytes": 15360,
+      "shared_bytes": 15364,
       "stack_bytes": 0,
       "spill_stores_bytes": 0,
       "spill_loads_bytes": 0,

@@ -13,7 +13,7 @@ import statistics
 import struct
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from operator import index
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -31,6 +31,7 @@ DRAFT = ds.ROOT / "Muse-Glimmer-1.5-30B-INT4-assistant"
 QUALITY = {
     "gpqa": ("correct", "gpqa_accuracy_pct"),
     "osworld": ("valid_action", "osworld_valid_action_pct"),
+    "osworld_v2": ("valid_action", "osworld_v2_valid_action_pct"),
     "coding": ("passed", "coding_pass_pct"),
 }
 
@@ -48,6 +49,20 @@ class Policy:
     tip_gap_thresh: float = 5.0
     long_ctx_threshold: int | None = None
     long_ctx_budget: int = 16
+    tau_high_conf: float | None = None
+    gap_lo: float | None = None
+    gap_hi: float | None = None
+    tip_min_depth: int | None = None
+    tip_max_candidates: int | None = None
+    use_gpu_tip31: bool = False
+
+
+V5 = Policy(32, tau=2.0, tau_high_conf=1.25, gap_lo=2.5, gap_hi=5.0, max_branch=6,
+            use_tip_graft=True, tip_max_len=16, tip_gap_thresh=0.0, tip_min_depth=15,
+            tip_max_candidates=2, long_ctx_threshold=None)
+V5_OPT = Policy(32, tau=2.0, tau_high_conf=1.35, gap_lo=4.5, gap_hi=8.5, max_branch=8,
+                use_tip_graft=True, tip_max_len=16, tip_gap_thresh=0.0, tip_min_depth=15,
+                tip_max_candidates=2, long_ctx_threshold=65536, long_ctx_budget=16)
 
 
 POLICIES = {
@@ -61,7 +76,33 @@ POLICIES = {
     "tree_m32_tip31_graft": Policy(32, max_graft=6, use_tip_graft=True, tip_max_len=16, tip_gap_thresh=5.0, long_ctx_threshold=65536, long_ctx_budget=16),
     "tree_m32_hot65k": Policy(32, hot="65k"),
     "tree_m32_hot32k": Policy(32, hot="32k"),
+    "tree_m32_v5": V5,
+    "tree_m32_v5_d12": replace(V5, tip_min_depth=12),
+    "tree_m32_v5_b8": replace(V5, max_branch=8),
+    "tree_m32_v5_opt": V5_OPT,
+    "tree_m32_v5_gpu": replace(V5_OPT, use_gpu_tip31=True),
 }
+
+
+def _accepts(parameters, key):
+    if key in parameters:
+        return parameters[key].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                        inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
+def _verifier_options(verifier, bf16_window):
+    if _accepts(inspect.signature(verifier).parameters, "bf16_window"):
+        return {"bf16_window": bf16_window}
+    return {}
+
+
+def _set_warps(extension, requested):
+    setter = getattr(extension, "set_imma_small_n_warps", None)
+    if requested is not None and callable(setter):
+        setter(requested)
+        return requested
+    return None
 
 
 def _options(policy, decoder, draft_engine, hot_ids=None):
@@ -77,17 +118,22 @@ def _options(policy, decoder, draft_engine, hot_ids=None):
             raise ValueError("This DFlash2SpeculativeDecoder does not support grafting")
         if "use_ngram_graft" in names:
             opts["use_ngram_graft"] = True
-    if policy.use_tip_graft:
-        if "use_tip_graft" not in names:
-            raise ValueError("This DFlash2SpeculativeDecoder does not support use_tip_graft")
-        opts["use_tip_graft"] = True
-        opts["tip_max_len"] = policy.tip_max_len
-        opts["tip_gap_thresh"] = policy.tip_gap_thresh
-    if policy.long_ctx_threshold is not None:
-        if "long_ctx_threshold" not in names:
-            raise ValueError("This DFlash2SpeculativeDecoder does not support long_ctx_threshold")
-        opts["long_ctx_threshold"] = policy.long_ctx_threshold
-        opts["long_ctx_budget"] = policy.long_ctx_budget
+    if policy.use_tip_graft or policy.use_gpu_tip31:
+        features = ["tip_max_len", "tip_gap_thresh"]
+        if policy.use_gpu_tip31:
+            features.insert(0, "use_gpu_tip31")
+        else:
+            features.insert(0, "use_tip_graft")
+        if policy.tau_high_conf is not None:
+            features.extend(("tau_high_conf", "gap_lo", "gap_hi", "tip_min_depth", "tip_max_candidates"))
+            if _accepts(names, "long_ctx_threshold"):
+                features.append("long_ctx_threshold")  # explicitly disable a decoder's fallback
+        if policy.long_ctx_threshold is not None:
+            features.extend(("long_ctx_threshold", "long_ctx_budget"))
+        for key in features:
+            if not _accepts(names, key):
+                raise ValueError(f"This DFlash2SpeculativeDecoder does not support {key}")
+            opts[key] = getattr(policy, key)
     if policy.hot:
         if "hot_vocab_ids" in names:
             opts["hot_vocab_ids"] = hot_ids
@@ -133,13 +179,27 @@ class GPUBackend:
                     if policy.long_ctx_budget not in native:
                         raise ValueError(f"{name} long_ctx_budget requires native width {policy.long_ctx_budget}")
                     widths.add(policy.long_ctx_budget)
+        verifier_opts = _verifier_options(MuseGlimmer262KSpecEngine, args.bf16_window)
+        warps = None
+        if args.imma_small_n_warps is not None:
+            try:
+                from fast_muse_262k import muse_262k_cuda
+            except ImportError:
+                try:
+                    import muse_262k_cuda
+                except ModuleNotFoundError as err:
+                    if err.name != "muse_262k_cuda":
+                        raise
+                    muse_262k_cuda = None
+            warps = _set_warps(muse_262k_cuda, args.imma_small_n_warps)
         self.target = MuseGlimmerW4A8Engine(str(ds.MODEL))
         self.spec = MuseGlimmer262KSpecEngine(
             self.target, max_seq_len=self.limit, taps=DFLASH2_TAPS, save_logits=False,
-            supported_m=tuple(sorted(widths)))
+            supported_m=tuple(sorted(widths)), **verifier_opts)
         self.spec.capture_graphs(tuple(sorted(widths)))
         self.info = dict(device=torch.cuda.get_device_name(self.spec.device), torch=str(torch.__version__),
-                         cuda=torch.version.cuda, supported_m=sorted(widths))
+                         cuda=torch.version.cuda, supported_m=sorted(widths),
+                         bf16_window=verifier_opts.get("bf16_window"), imma_small_n_warps=warps)
 
     def prepare(self, name):
         if self.decoder is not None:
@@ -263,9 +323,12 @@ def parse_args(argv=None):
     p.add_argument("--suites", default="coding,gpqa,osworld,workloads")
     p.add_argument("--gpqa-n", type=int, default=25)
     p.add_argument("--osworld-n", type=int, default=12)
+    p.add_argument("--osworld-v2-n", type=int, default=36, help="1..108 local OSWorld V2 cases")
     p.add_argument("--coding-n", type=int, default=12)
     p.add_argument("--policies", default="m1,tree_m16", help="Comma-separated: " + ",".join(POLICIES))
     p.add_argument("--max-seq-len", type=int, choices=(4096, 262144, 524288), default=262144)
+    p.add_argument("--bf16-window", type=int, default=8192)
+    p.add_argument("--imma-small-n-warps", type=int, choices=(1, 2, 4))
     p.add_argument("--verify-exact-m1", type=int, default=0, metavar="N")
     p.add_argument("--output", type=Path, default=ds.HERE / "results.json",
                    help="Atomically checkpoint after each prompt. Same arguments resume a prior file.")
@@ -275,9 +338,11 @@ def parse_args(argv=None):
         if len(values) != len(set(values)) or any(v not in allowed for v in values):
             p.error(f"--{key} must contain distinct names from {','.join(allowed)}")
         setattr(args, key, values)
-    for name, max_n in (("gpqa", 100), ("osworld", 24), ("coding", 12)):
+    for name, max_n in (("gpqa", 100), ("osworld", 24), ("osworld_v2", 108), ("coding", 12)):
         if not 1 <= getattr(args, name + "_n") <= max_n:
-            p.error(f"--{name}-n must be in 1..{max_n}")
+            p.error(f"--{name.replace('_', '-')}-n must be in 1..{max_n}")
+    if args.bf16_window < 0:
+        p.error("--bf16-window must be nonnegative")
     if args.verify_exact_m1 < 0:
         p.error("--verify-exact-m1 must be nonnegative")
     return args
@@ -290,6 +355,8 @@ def _configuration(args, mode, plan):
               ds.HERE / "python_worker.py", ds.DATA / "manifest.json",
               *(ds.MODEL / n for n in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"))]
     shards = {}
+    if "osworld_v2" in plan:
+        inputs.extend([ds.OSWORLD_V2_SUMMARY, ds.OSWORLD_V2_LOCAL / "osworld_v2_tasks.json"])
     if mode == "gpu":
         inputs.append(ds.ROOT / "muse_w4a8_engine.py")
         for folder, files in (("fast_muse_262k", ("layout.py", "prefill.py", "long_spec_engine.py")),
@@ -309,6 +376,7 @@ def _configuration(args, mode, plan):
                 suites={s: len(entries) for s, entries in plan.items()},
                 policies={name: asdict(POLICIES[name]) for name in args.policies},
                 max_seq_len=args.max_seq_len, verify_exact_m1=args.verify_exact_m1,
+                bf16_window=args.bf16_window, imma_small_n_warps=args.imma_small_n_warps,
                 sha256={p.resolve().relative_to(ds.ROOT).as_posix(): ds.sha256(p) for p in inputs},
                 weight_files_size_mtime_ns=shards)
 
@@ -349,17 +417,42 @@ def _resume(path, config, plan):
     return report
 
 
+def _checkpoint_path(output, plan):
+    """Only aggregated V2 results may leave the ignored directory."""
+    resolved = output.resolve()
+    if "osworld_v2" not in plan or resolved.is_relative_to(ds.OSWORLD_V2_LOCAL.resolve()):
+        return output
+    key = hashlib.sha256(os.fsencode(os.path.normcase(resolved))).hexdigest()
+    return ds.OSWORLD_V2_LOCAL / "checkpoints" / (key + ".json")
+
+
+def _save_results(output, checkpoint, report):
+    _save(checkpoint, report)
+    if checkpoint == output:
+        return
+    results = report["results"].copy()
+    results["osworld_v2"] = {name: dict(samples=[], aggregate=group["aggregate"], samples_private=True)
+                             for name, group in results["osworld_v2"].items()}
+    _save(output, dict(report, results=results))
+
+
 def run(args, backend=None):
+    subsets = {s: ds.cases(s)[:getattr(args, s + "_n", None)] for s in args.suites}
     tok = ds.MuseTokenizer()
     plan = {}
-    for suite in args.suites:
-        subset = ds.cases(suite)[:getattr(args, suite + "_n", None)]
+    for suite, subset in subsets.items():
         plan[suite] = [(case, case.encode(tok)) for case in subset]
         if any(len(ids) + c.max_new_tokens - 1 > args.max_seq_len for c, ids in plan[suite]):
             raise ValueError(f"Insufficient --max-seq-len for {suite} with its full generation budget")
     mode = "gpu" if backend is None else backend.name
     config = _configuration(args, mode, plan)
-    report = _resume(args.output, config, plan)
+    checkpoint = _checkpoint_path(args.output, plan)
+    if checkpoint != args.output and args.output.exists():
+        if not checkpoint.exists():
+            raise ValueError("Missing private V2 checkpoint. Use a new --output.")
+        if json.loads(args.output.read_bytes()).get("config") != config:
+            raise ValueError("Inputs, code or arguments differ from the public report. Use a new --output.")
+    report = _resume(checkpoint, config, plan)
     results = report["results"]
     pending = {
         policy: [(s, i, *entries[i]) for s, entries in plan.items()
@@ -367,16 +460,16 @@ def run(args, backend=None):
         for policy in args.policies
     }
     if not any(pending.values()):
-        if not report["complete"]:
+        if not report["complete"] or checkpoint != args.output:
             report["complete"] = True
-            _save(args.output, report)
+            _save_results(args.output, checkpoint, report)
         return report
     if backend is None:
         backend = GPUBackend(args)
     if "runtime" in report and report["runtime"] != backend.info:
         raise ValueError("Cannot resume on a different runtime")
     report.update(runtime=backend.info, complete=False)
-    _save(args.output, report)
+    _save_results(args.output, checkpoint, report)
 
     # Only in-memory references. Never persist private text or generated ID arrays.
     references = {}
@@ -398,11 +491,11 @@ def run(args, backend=None):
             group = results[s][policy]
             group["samples"].append(row)
             group["aggregate"] = aggregate(s, group["samples"])
-            _save(args.output, report)
+            _save_results(args.output, checkpoint, report)
             print(f"{policy} {s} {i+1}/{len(plan[s])} {row['tok_per_s']:.2f} tok/s "
                   f"exact_m1={row['exact_m1']}", flush=True)
     report["complete"] = True
-    _save(args.output, report)
+    _save_results(args.output, checkpoint, report)
     return report
 
 
@@ -413,8 +506,12 @@ def main(argv=None, *, backend=None):
         for policy, group in groups.items():
             stats = group["aggregate"]
             mismatch |= stats["exact_m1_checked"] != stats["exact_m1_matches"]
+            quality = ""
+            if suite == "osworld_v2":
+                metric = QUALITY[suite][1]
+                quality = f", {metric}={stats[metric]:.2f}"
             print(f"{suite}/{policy}: {stats['weighted_tok_per_s']:.2f} weighted tok/s, "
-                  f"M=1 matches {stats['exact_m1_matches']}/{stats['exact_m1_checked']}")
+                  f"M=1 matches {stats['exact_m1_matches']}/{stats['exact_m1_checked']}{quality}")
     return int(mismatch)
 
 

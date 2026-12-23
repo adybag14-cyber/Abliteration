@@ -23,7 +23,8 @@ EXPORTS = (
     "w4a16_q4_gemm", "w4a16_q4_gemm_b1", "bf16_projection", "embed_raw_q4", "fill_block_embed_raw",
     "rms_norm", "grouped_conv_prepare", "grouped_conv_finish_add_norm", "swiglu_bf16",
     "inject_kv_scatter", "inject_kv_scatter_host", "dflash2_swa_bidir_attn",
-    "topk16_vocab", "selector_lattice_tree", "apply_tip_graft", "match_and_gather_taps",
+    "topk16_vocab", "selector_lattice_tree", "apply_tip_graft", "gpu_tip31_graft",
+    "match_and_gather_taps",
 )
 NVFLAGS = (
     "--use-local-env", "-allow-unsupported-compiler", "-std=c++17", "-O3", "-arch=sm_89",
@@ -50,6 +51,8 @@ def resources(log):
     data = {}
     for name, stack, stores, loads, regs, other in reports:
         limit = 32 if "apply_tip_graft_kernel" in name else MAX_REGISTERS
+        if "gpu_tip31_graft_kernel" in name:
+            limit = 48
         if any(map(int, (stack, stores, loads))) or int(regs) > limit:
             raise RuntimeError(f"Exceeded stack/spill/register budget in {name} ({stack}/{stores}/{loads}/{regs})")
         smem = re.search(r"(\d+) bytes smem", other)
@@ -93,7 +96,7 @@ def audit(binary, env, data):
         raise RuntimeError("Incomplete SASS coverage")
     for kernel in ("topk_shards_kernelILi4E", "topk_shards_kernelILi8E",
                    "topk_shards_kernelILi25E", "topk_merge_kernel", "match_path_kernel",
-                   "gather_taps_kernel", "apply_tip_graft_kernel"):
+                   "gather_taps_kernel", "apply_tip_graft_kernel", "gpu_tip31_graft_kernel"):
         if not any(kernel in name for name in data):
             raise RuntimeError(f"Missing SM89 kernel {kernel}")
 

@@ -11,6 +11,7 @@ import triton.language as tl
 
 from muse_w4a8_engine import rms_norm_fp32, rotate_half_rope
 from . import muse_262k_cuda as cuda
+from .layout import STAGE
 
 WINDOW = 2048
 SDPA_LIMIT = 3072
@@ -28,10 +29,26 @@ def _unpack(codes, meta, row, dim, valid):
     return ((x + off) * scale).to(tl.bfloat16)
 
 
-@triton.jit(do_not_specialize=["start", "size", "pitch"],
-            do_not_specialize_on_alignment=["start", "size", "pitch"])
+@triton.jit
+def _accumulate(q, k, v, top, mass, accum, distance, valid, GLOBAL: tl.constexpr):
+    live = (distance >= 0) & valid[None, :]
+    if not GLOBAL:
+        live = live & (distance < 2048)
+    scores = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * 0.08838834764831845
+    scores = tl.where(live, scores, -float("inf"))
+    new_top = tl.maximum(top, tl.max(scores, 1))
+    alpha = tl.exp(top - new_top)
+    prob = tl.exp(scores - new_top[:, None])
+    mass = mass * alpha + tl.sum(prob, 1)
+    accum = tl.dot(prob, v.to(tl.float32), accum * alpha[:, None],
+                   input_precision="ieee", out_dtype=tl.float32)
+    return new_top, mass, accum
+
+
+@triton.jit(do_not_specialize=["start", "size", "pitch", "window"],
+            do_not_specialize_on_alignment=["start", "size", "pitch", "window"])
 def _prefill_attention(Q, K, V, KC, KM, VC, VM, Y, start, size, pitch,
-                       GLOBAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+                       window, GLOBAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
     head = tl.program_id(1)
     kv = head // 16
     begin = tl.program_id(0) * BM
@@ -40,17 +57,28 @@ def _prefill_attention(Q, K, V, KC, KM, VC, VM, Y, start, size, pitch,
     qidx = (qrow[:, None] * 32 + head) * 128 + dim[None, :]
     q = tl.load(Q + qidx, mask=qrow[:, None] < size, other=0.)
     limit = start + tl.minimum(size, begin + BM)
-    lower = 0
-    if not GLOBAL:
-        lower = tl.maximum(0, start + begin + 1 - 2048)
     top = tl.full([BM], -float("inf"), tl.float32)
     mass = tl.zeros([BM], tl.float32)
     accum = tl.zeros([BM, 128], tl.float32)
+    if GLOBAL:
+        # Separate loops avoid keeping both address calculations and
+        # both data formats live. Only a clamped final tile may be short.
+        lower = tl.minimum(window, limit)
+        for base in tl.range(0, lower, BN, num_stages=1):
+            t = base + tl.arange(0, BN)
+            valid = t < lower
+            ix = (kv * (window + 32) + t)[:, None] * 128 + dim[None, :]
+            k = tl.load(K + ix, valid[:, None], 0.)
+            v = tl.load(V + ix, valid[:, None], 0.)
+            top, mass, accum = _accumulate(q, k, v, top, mass, accum,
+                                            start + qrow[:, None] - t[None, :], valid, GLOBAL)
+    else:
+        lower = tl.maximum(0, start + begin + 1 - 2048)
     for base in tl.range(lower, limit, BN, num_stages=1):
         t = base + tl.arange(0, BN)
         valid = t < limit
         if GLOBAL:
-            row = kv * pitch + t
+            row = kv * pitch + (t - window)
             k = _unpack(KC, KM, row, dim, valid)
             v = _unpack(VC, VM, row, dim, valid)
         else:
@@ -62,19 +90,8 @@ def _prefill_attention(Q, K, V, KC, KM, VC, VM, Y, start, size, pitch,
                          tl.load(K + chunk, cur[:, None], 0.))
             v = tl.where(prev[:, None], tl.load(VC + ring, prev[:, None], 0.),
                          tl.load(V + chunk, cur[:, None], 0.))
-        distance = start + qrow[:, None] - t[None, :]
-        live = (distance >= 0) & valid[None, :]
-        if not GLOBAL:
-            live = live & (distance < 2048)
-        scores = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * 0.08838834764831845
-        scores = tl.where(live, scores, -float("inf"))
-        new_top = tl.maximum(top, tl.max(scores, 1))
-        alpha = tl.exp(top - new_top)
-        prob = tl.exp(scores - new_top[:, None])
-        mass = mass * alpha + tl.sum(prob, 1)
-        accum = tl.dot(prob, v.to(tl.float32), accum * alpha[:, None],
-                       input_precision="ieee", out_dtype=tl.float32)
-        top = new_top
+        top, mass, accum = _accumulate(q, k, v, top, mass, accum,
+                                        start + qrow[:, None] - t[None, :], valid, GLOBAL)
     # Store to the caller's output dtype (BF16 in production).
     tl.store(Y + qidx, accum / mass[:, None], mask=qrow[:, None] < size)
 
@@ -82,12 +99,17 @@ def _prefill_attention(Q, K, V, KC, KM, VC, VM, Y, start, size, pitch,
 def stream(q, k, v, bank, start):
     """Q is [T,32,128]. Chunk K/V are [2,T,128], already rotated for SWA."""
     n = q.size(0)
-    packed = len(bank) == 4
-    kc, km, vc, vm = bank if packed else (bank[0], bank[0], bank[1], bank[1])
+    packed = len(bank) == 6
+    window = 0
+    if packed:
+        k, v, kc, km, vc, vm = bank
+        window = k.size(1) - STAGE
+    else:
+        kc, km, vc, vm = bank[0], bank[0], bank[1], bank[1]
     y = torch.empty_like(q, memory_format=torch.contiguous_format)
     _prefill_attention[(triton.cdiv(n, BLOCK_M), 32)](
         q.contiguous(), k, v, kc, km, vc, vm, y, start, n, kc.size(1),
-        packed, BLOCK_M, BLOCK_N, num_warps=WARPS, num_stages=1)
+        window, packed, BLOCK_M, BLOCK_N, num_warps=WARPS, num_stages=1)
     return y
 
 

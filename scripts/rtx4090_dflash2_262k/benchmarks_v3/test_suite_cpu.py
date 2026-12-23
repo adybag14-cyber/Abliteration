@@ -12,8 +12,9 @@ import statistics
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 HERE = Path(__file__).resolve().parent
@@ -24,9 +25,10 @@ os.environ.update(CUDA_VISIBLE_DEVICES="-1", HF_HUB_OFFLINE="1", HF_HUB_DISABLE_
 import torch
 
 if __package__:
-    from . import build_hot_vocab as hot, checks, datasets as ds, run_benchmarks as run
+    from . import build_hot_vocab as hot, build_osworld_v2 as builder, checks, datasets as ds, run_benchmarks as run
 else:
     import build_hot_vocab as hot
+    import build_osworld_v2 as builder
     import checks
     import datasets as ds
     import run_benchmarks as run
@@ -34,6 +36,8 @@ else:
 SELF = " to=self<|message|>"
 EXIT = "<|eom|>" + ds.USER_HEADER
 END = "<|eot|>"
+PUBLIC = ("gpqa", "osworld", "coding", "workloads")
+HAS_V2 = (ds.OSWORLD_V2_LOCAL / "osworld_v2_tasks.json").is_file()
 
 
 def setUpModule():
@@ -90,6 +94,24 @@ def plan_text(row, alternative=0):
         elif method in ("press", "write"):
             arg = repr(arg)
         lines.append(f"pyautogui.{method}({arg})")
+    return "\n".join(lines)
+
+
+def v2_fixture(row, *, click=False, wrong_subject=False, wrong_resource=False):
+    """An activation, a resource open and a subject search, never executed."""
+    launcher = row["launchers"][0]
+    x, y = launcher["center"]
+    lines = [f"pyautogui.click({x}, {y})" if click else f"bash({launcher['command']!r})"]
+    rule = row["rubric"]
+    if rule["resources"]:
+        resource = "/tmp/unrelated.invalid" if wrong_resource else rule["resources"][0]
+        key = "l" if resource.startswith("http") else "o"
+        lines.extend([f"pyautogui.hotkey('ctrl', '{key}')", f"pyautogui.write({resource!r})",
+                      "pyautogui.press('enter')"])
+    for subject in rule["subjects"][:rule["min_subjects"]]:
+        target = "unrelated_subject_000" if wrong_subject else subject
+        lines.extend(["pyautogui.hotkey('ctrl', 'f')", f"pyautogui.write({target!r})",
+                      "pyautogui.press('enter')"])
     return "\n".join(lines)
 
 
@@ -209,7 +231,7 @@ class DataTests(unittest.TestCase):
         self.assertTrue(out["has_clean_eom"])
 
     def test_all_prompt_ids(self):
-        for suite in ds.SUITES:
+        for suite in PUBLIC:
             for c in ds.cases(suite):
                 if suite == "workloads":
                     expected = old_tok.tokenizer.apply_chat_template(
@@ -275,6 +297,108 @@ class DataTests(unittest.TestCase):
         malformed = 'pyautogui.hotkey("ctrl", "shift+t")'
         self.assertFalse(checks.grade_action(ds.osworld_offline()[12], malformed, True)["action_schema"])
 
+    def test_missing_osworld_v2(self):
+        self.assertEqual(set(ds.SUITES), set(PUBLIC) | {"osworld_v2"})
+        with patch.object(ds, "OSWORLD_V2_LOCAL", HERE / "absent-v2-test"):
+            with self.assertRaisesRegex(FileNotFoundError, "build_osworld_v2[.]py"):
+                ds.cases("osworld_v2")
+            with self.assertRaisesRegex(FileNotFoundError, "build_osworld_v2[.]py"):
+                run.main(["--suites", "osworld_v2"], backend=Mock())
+            self.assertEqual([len(ds.cases(s)) for s in PUBLIC], [100, 24, 12, 4])
+            self.assertEqual(set(run.parse_args([]).suites), set(PUBLIC))
+
+    def test_v2_rejects_dynamic_code(self):
+        tree = ast.parse("class Example:\n    instruction = arbitrary_call('hello')")
+        decoder = builder.Text(tree, tree.body[0], "synthetic")
+        with self.assertRaisesRegex(ValueError, "Unsupported text"):
+            decoder.read(decoder.values["instruction"])
+
+    @unittest.skipUnless(HAS_V2, "Gated V2 data absent")
+    def test_v2_provenance_and_balance(self):
+        local = ds.OSWORLD_V2_LOCAL
+        self.assertEqual((local / ".gitignore").read_text().strip(), "*")
+        summary = json.loads(ds.OSWORLD_V2_SUMMARY.read_bytes())
+        self.assertEqual(set(summary), {"commit", "count", "sha256", "category_counts"})
+        self.assertEqual(summary["commit"], builder.COMMIT)
+        self.assertEqual(summary["sha256"], ds.sha256(local / "osworld_v2_tasks.json"))
+        tasks = ds.osworld_v2()
+        self.assertEqual(summary["count"], len(tasks))
+        self.assertEqual(len({r["id"] for r in tasks}), 108)
+        self.assertEqual(len({r["instruction"] for r in tasks}), 108)
+        self.assertEqual(Counter(r["domain"] for r in tasks), summary["category_counts"])
+        for count in (12, 36, 108):
+            self.assertEqual({r["domain"] for r in tasks[:count]}, set(summary["category_counts"]))
+        for count in (12, 36):
+            self.assertEqual(Counter(r["domain"] for r in tasks[:count]),
+                             {name: count // 12 for name in summary["category_counts"]})
+        self.assertEqual({a for r in tasks[:36] for a in r["apps"]}, {a for r in tasks for a in r["apps"]})
+        manifest = local / "manifests" / "task_hashes.json"
+        pinned = local / "manifests" / "pinned_sha256.json"
+        self.assertEqual(ds.sha256(manifest), builder.MANIFEST_SHA256)
+        self.assertEqual(ds.sha256(pinned), builder.PINNED_INDEX_SHA256)
+        meta, hashes = json.loads(manifest.read_bytes()), json.loads(pinned.read_bytes())
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(
+                builder, "fetch", side_effect=AssertionError("unexpected network access")):
+            self.assertTrue(builder.download(None) == hashes)
+        self.assertEqual(meta["source_revision"], builder.SOURCE)
+        self.assertEqual(len(hashes), 108)
+        self.assertEqual(set(hashes), set(meta["files"]))
+        by_id = {r["id"]: r for r in tasks}
+        for name, sha in hashes.items():
+            path = local / "raw_tasks" / name
+            self.assertTrue(ds.sha256(path) == sha)
+            self.assertTrue(ds.sha256(local / "manifest_source" / "raw_tasks" / name)
+                            == meta["files"][name]["sha256"])
+            _, _, _, raw = builder.read_task(path)
+            row = by_id[raw["id"]]
+            self.assertTrue(row["instruction"].strip() and row["instruction"] == raw["instruction"])
+            self.assertTrue(row["class_name"] == raw["class_name"] and row["id"] == row["task_id"])
+            self.assertTrue(row["apps"] and row["commands"] and row["evaluator_checks"]
+                            and row["rubric"]["subjects"])
+            self.assertTrue(all(s in row["instruction"] for s in row["rubric"]["subjects"]))
+            self.assertTrue(all(p in row["instruction"] or p in row["resources"]
+                                for p in row["rubric"]["resources"]))
+
+    @unittest.skipUnless(HAS_V2, "Gated V2 data absent")
+    def test_v2_all_prompts_and_actions(self):
+        cases = ds.cases("osworld_v2")
+        self.assertEqual(len(cases), 108)
+        for c in cases:
+            row = c.item
+            self.assertEqual((c.effort, c.max_new_tokens), ("xhigh", 2048))
+            self.assertTrue(row["prompt"] == c.text)
+            self.assertTrue(all(part in c.text for part in (
+                "Ubuntu", "1920x1080", row["instruction"], row["terminal"], *row["accessibility_tree"])))
+            self.assertTrue("evaluator_checks" not in c.text and "rubric" not in c.text)
+            expected = prior.render_prompt(old_tok, c.text, "xhigh")
+            self.assertTrue(c.render(tok) == expected)
+            ids = c.encode(tok)
+            self.assertTrue(ids == old_tok.encode(expected, add_special_tokens=False))
+            self.assertLessEqual(len(ids) + c.max_new_tokens, 4096)
+            for click in (True, False):
+                good = fenced(v2_fixture(row, click=click))
+                score = checks.score(c, tok, tok.encode(answer(good)))
+                self.assertTrue(all(score[k] for k in ("python_syntax", "action_schema", "target_match",
+                                                       "has_clean_eom", "valid_action")))
+                self.assertFalse(checks.grade_action(row, good, False)["valid_action"])
+            bad = v2_fixture(row, wrong_subject=True)
+            self.assertFalse(checks.grade_action(row, bad, True)["valid_action"])
+            if row["rubric"]["resources"]:
+                self.assertFalse(checks.grade_action(row, v2_fixture(row, wrong_resource=True),
+                                                     True)["valid_action"])
+            plan = v2_fixture(row)
+            self.assertFalse(checks.grade_action(row, fenced(plan).replace("python", "bash", 1),
+                                                 True)["valid_action"])
+            dirty = SELF + "Check.<|eom|>extra" + ds.USER_HEADER + plan + END
+            self.assertFalse(checks.score(c, tok, tok.encode(dirty))["valid_action"])
+            self.assertFalse(checks.grade_action(row, "bash(", True)["python_syntax"])
+            for prefix in ("import os", "bash(variable)", "bash('echo test && ls')",
+                           "pyautogui.click(1920, 10)", "pyautogui.write(text='x')", "# comment"):
+                self.assertFalse(checks.grade_action(row, prefix + "\n" + plan, True)["action_schema"])
+            wrong_app = "bash('unknown-app')\n" + plan.partition("\n")[2]
+            self.assertFalse(checks.grade_action(row, wrong_app, True)["target_match"])
+            self.assertFalse(checks.score(c, tok, tok.encode(ds.USER_HEADER + plan + END))["valid_action"])
+
     def test_coding(self):
         entries = ds.cases("coding")
         self.assertEqual(len(entries), 12)
@@ -329,13 +453,13 @@ class MockDecoder:
     name = "cpu_mock"
     info = {"device": "cpu", "synthetic": True}
 
-    def __init__(self, *, mismatch=False, interrupt_after=None):
+    def __init__(self, *, mismatch=False, interrupt_after=None, suites=PUBLIC):
         self.calls = []
         self.mismatch = mismatch
         self.interrupt_after = interrupt_after
         self.known = {}
-        for suite in ds.SUITES:
-            for i, c in enumerate(ds.cases(suite)[:4]):
+        for suite in suites:
+            for i, c in enumerate(ds.cases(suite)[:12 if suite == "osworld_v2" else 4]):
                 self.known[tuple(c.encode(tok))] = (i, c)
 
     def prepare(self, name):
@@ -353,6 +477,8 @@ class MockDecoder:
             reply = "Answer: " + "ABCD"[(c.item["answer"] + offset) % 4]
         elif c.suite == "osworld":
             reply = plan_text(c.item) if not i else "pyautogui.click(1, 2)"
+        elif c.suite == "osworld_v2":
+            reply = fenced(v2_fixture(c.item, wrong_subject=bool(i % 2)))
         elif c.suite == "coding":
             reply = fenced(SOLUTIONS[c.id]) if not i else "def first_ge(a,x): return 0"
         else:
@@ -363,7 +489,7 @@ class MockDecoder:
             ids.insert(ids.index(200007), 42)
         n = len(ids) - 1
         return ids, dict(decode_tokens=n, generated_tokens=n + 1, cycles=(n + 1) // 2,
-                         decode_ms=[100., 50., 400., 200.][i], prefill_ms=1. + i,
+                         decode_ms=[100., 50., 400., 200.][i % 4], prefill_ms=1. + i,
                          peak_vram_gib=float(i), finish_reason="eos")
 
 
@@ -458,8 +584,9 @@ class RunnerTests(unittest.TestCase):
             pass
 
         def modern(*, max_graft=None, use_ngram_graft=None, hot_vocab_ids=None,
-                   use_tip_graft=False, tip_max_len=16, tip_gap_thresh=5.0,
-                   long_ctx_threshold=None, long_ctx_budget=16):
+                   use_tip_graft=False, use_gpu_tip31=False, tip_max_len=16, tip_gap_thresh=5.0,
+                   long_ctx_threshold=None, long_ctx_budget=16, tau_high_conf=None,
+                   gap_lo=None, gap_hi=None, tip_min_depth=None, tip_max_candidates=None):
             pass
 
         args = run.parse_args(["--policies", ",".join(run.POLICIES)])
@@ -479,6 +606,84 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(draft, {"hot_vocab_ids": "ids"})
         with self.assertRaisesRegex(RuntimeError, "disabled"):
             run.GPUBackend(args)
+
+    def test_v5_bindings_and_cli(self):
+        def current(*, budget, tau, tau_high_conf, gap_lo, gap_hi, max_branch, linear_only,
+                    use_tip_graft, tip_max_len, tip_gap_thresh, tip_min_depth,
+                    tip_max_candidates, long_ctx_threshold=65536):
+            return locals()
+
+        def legacy(*, use_tip_graft, tip_max_len, tip_gap_thresh):
+            pass
+
+        for suffix, depth, branch in (("", 15, 6), ("_d12", 12, 6), ("_b8", 15, 8)):
+            policy = run.POLICIES["tree_m32_v5" + suffix]
+            opts, draft = run._options(policy, current, legacy)
+            self.assertFalse(draft)
+            self.assertEqual(current(**opts), dict(
+                budget=32, tau=2., tau_high_conf=1.25, gap_lo=2.5, gap_hi=5., max_branch=branch,
+                linear_only=False, use_tip_graft=True, tip_max_len=16, tip_gap_thresh=0.,
+                tip_min_depth=depth, tip_max_candidates=2, long_ctx_threshold=None))
+            with self.assertRaisesRegex(ValueError, "tau_high_conf"):
+                run._options(policy, legacy, legacy)
+        default = run.parse_args([])
+        self.assertEqual((default.osworld_v2_n, default.bf16_window, default.imma_small_n_warps),
+                         (36, 8192, None))
+        self.assertEqual(run._verifier_options(legacy, 8192), {})
+        self.assertEqual(run._verifier_options(lambda *, bf16_window: None, 8192), {"bf16_window": 8192})
+        args = run.parse_args(["--osworld-v2-n", "108", "--bf16-window", "16384",
+                               "--imma-small-n-warps", "4"])
+        self.assertEqual((args.osworld_v2_n, args.bf16_window, args.imma_small_n_warps), (108, 16384, 4))
+        ext = Mock()
+        self.assertIsNone(run._set_warps(ext, None))
+        self.assertIsNone(run._set_warps(object(), 2))
+        self.assertEqual(run._set_warps(ext, args.imma_small_n_warps), 4)
+        ext.set_imma_small_n_warps.assert_called_once_with(4)
+        for key, value in (("--osworld-v2-n", "0"), ("--osworld-v2-n", "109"),
+                           ("--bf16-window", "-1"), ("--imma-small-n-warps", "3")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run.parse_args([key, value])
+
+    @unittest.skipUnless(HAS_V2, "Gated V2 data absent")
+    def test_v2_cli_schema_resume_and_privacy(self):
+        args = ["--output", str(self.out), "--suites", "osworld_v2", "--osworld-v2-n", "12",
+                "--policies", "linear_m16,tree_m32_v5"]
+        suites = ("osworld_v2",)
+        private = run._checkpoint_path(self.out, suites)
+        self.assertTrue(private.is_relative_to(ds.OSWORLD_V2_LOCAL))
+        self.addCleanup(private.unlink, missing_ok=True)
+        with self.assertRaises(InterruptedError):
+            run.main(args, backend=MockDecoder(suites=suites, interrupt_after=14))
+        self.assertFalse(json.loads(self.out.read_bytes())["complete"])
+        backend = MockDecoder(suites=suites)
+        self.assertEqual(run.main(args, backend=backend), 0)
+        self.assertEqual(backend.calls, [("tree_m32_v5", "osworld_v2", i) for i in range(2, 12)])
+        report = json.loads(private.read_bytes())
+        public = json.loads(self.out.read_bytes())
+        self.assertEqual(report["schema_version"], 1)
+        self.assertTrue(report["complete"] and public["complete"])
+        self.assertEqual(report["config"]["suites"], {"osworld_v2": 12})
+        self.assertEqual(report["config"]["bf16_window"], 8192)
+        self.assertEqual(report["config"]["policies"]["tree_m32_v5"]["tip_max_candidates"], 2)
+        key = "osworld_v2_valid_action_pct"
+        for name in ("linear_m16", "tree_m32_v5"):
+            group = report["results"]["osworld_v2"][name]
+            exported = public["results"]["osworld_v2"][name]
+            self.assertEqual(exported["aggregate"], group["aggregate"])
+            self.assertEqual(exported["samples"], [])
+            self.assertTrue(exported["samples_private"])
+            self.assertEqual(group["aggregate"]["count"], 12)
+            self.assertEqual(group["aggregate"]["passed_count"], 5)
+            self.assertAlmostEqual(group["aggregate"][key], 500 / 12)
+            self.assertEqual(len(group["samples"]), 12)
+            for i, sample in enumerate(group["samples"]):
+                self.assertEqual(sample[key], 100. if i % 2 == 0 and i != 2 else 0.)
+                self.assertFalse({"reply", "instruction", "rubric", "evaluator_checks"} & sample.keys())
+        self.assertEqual(run.main(args, backend=backend), 0)
+        self.assertEqual(len(backend.calls), 10)
+        for extra in (["--bf16-window", "0"], ["--imma-small-n-warps", "2"]):
+            with self.assertRaisesRegex(ValueError, "arguments differ"):
+                run.main(args + extra, backend=backend)
 
 
 if __name__ == "__main__":

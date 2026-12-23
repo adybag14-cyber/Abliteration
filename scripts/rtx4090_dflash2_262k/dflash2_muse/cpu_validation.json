@@ -2,34 +2,64 @@
   "gpu_tests_run": false,
   "cuda_visible_devices": "-1",
   "adaptive_graft_cases": 40,
-  "source_sha256": "0e2096fdf97478d053e7d9e6f735453840421e19c23f2ed3c1983e7fc031f6a1",
-  "binary_sha256": "c5d05360bffeaf1edf532e183f5647e1dba7073f1d998aa27df785fa9af7660b",
+  "adaptive_tau_gap_and_temperature": [
+    [
+      1.0,
+      2.0
+    ],
+    [
+      2.5,
+      2.0
+    ],
+    [
+      3.125,
+      1.8125
+    ],
+    [
+      3.75,
+      1.625
+    ],
+    [
+      4.375,
+      1.4375
+    ],
+    [
+      5.0,
+      1.25
+    ],
+    [
+      9.0,
+      1.25
+    ]
+  ],
+  "source_sha256": "63e1364438ba8da0b3c29dc5b936318aa1a2ded96d0acc32af778f3e2b344122",
+  "binary_sha256": "7daab0dccb375dd286f160265f3c575a497950eefda1ccdb9827e572e2a765fc",
   "tensors": 153,
   "packed_matrices": 36,
   "checkpoint_bytes": 1750399488,
   "weights_bytes": 1750561792,
   "ring_bytes": 41943040,
-  "scratch_bytes": 8431352,
-  "persistent_bytes": 1800936184,
-  "persistent_gib": 1.6772525236010551,
+  "scratch_bytes": 8431480,
+  "persistent_bytes": 1800936312,
+  "persistent_gib": 1.6772526428103447,
   "hot_vocab_memory": {
     "16": {
       "packed_bytes": 54912,
       "id_bytes": 128,
-      "persistent_bytes": 1800332408,
-      "persistent_with_graft_bytes": 1800332476
+      "persistent_bytes": 1800332536,
+      "persistent_with_graft_bytes": 1800332604
     },
     "32768": {
       "packed_bytes": 112459776,
       "id_bytes": 262144,
-      "persistent_bytes": 1912999288,
-      "persistent_with_graft_bytes": 1912999356
+      "persistent_bytes": 1912999416,
+      "persistent_with_graft_bytes": 1912999484
     },
     "65536": {
       "packed_bytes": 224919552,
       "id_bytes": 524288,
-      "persistent_bytes": 2025721208,
-      "persistent_with_graft_bytes": 2025721276
+      "persistent_bytes": 2025721336,
+      "persistent_with_graft_bytes": 2025721404
     }
   },
   "verifier_native_widths": [
@@ -121,6 +151,51 @@
       ]
     }
   },
+  "deep_leaf_graft_cases": 180,
+  "duplicate_guards": 3,
+  "gpu_tip31_search": {
+    "windows": 108,
+    "queries": 324,
+    "mismatches": 0
+  },
+  "gpu_tip31_mock": {
+    "widths": [
+      32,
+      32,
+      16,
+      16,
+      16
+    ],
+    "graph_replays": [
+      [
+        32,
+        16
+      ],
+      [
+        32,
+        32
+      ],
+      [
+        16,
+        32
+      ],
+      [
+        16,
+        16
+      ],
+      [
+        16,
+        16
+      ]
+    ],
+    "generated_tokens": 113,
+    "max_accepted": 32,
+    "cycles": 5,
+    "packet_copies": 5,
+    "tip_copies": 0,
+    "seed_copies": 1,
+    "mismatches": 0
+  },
   "cpu_synthetic_greedy": {
     "budgets": 32,
     "tokens_per_case": 38,
@@ -161,18 +236,66 @@
     "novel": {
       "p50": 1.6,
       "p90": 1.7,
-      "p99": 1.8
+      "p99": 2.1
     },
     "history": {
       "p50": 2.0,
       "p90": 2.2,
-      "p99": 2.9
+      "p99": 2.8
     },
     "self": {
-      "p50": 2.0,
-      "p90": 2.3,
-      "p99": 2.7
+      "p50": 1.9,
+      "p90": 2.1,
+      "p99": 2.5
     }
+  },
+  "multi_tip_query_cases": 24,
+  "multi_tip_query_bytes": 276,
+  "single_fallback_query_bytes": 140,
+  "multi_tip_serial_greedy": {
+    "cases": [
+      {
+        "depth": 12,
+        "secondary": false,
+        "accepted": 32
+      },
+      {
+        "depth": 12,
+        "secondary": true,
+        "accepted": 31
+      },
+      {
+        "depth": 13,
+        "secondary": false,
+        "accepted": 32
+      },
+      {
+        "depth": 13,
+        "secondary": true,
+        "accepted": 31
+      },
+      {
+        "depth": 14,
+        "secondary": false,
+        "accepted": 32
+      },
+      {
+        "depth": 14,
+        "secondary": true,
+        "accepted": 31
+      },
+      {
+        "depth": 15,
+        "secondary": false,
+        "accepted": 32
+      },
+      {
+        "depth": 15,
+        "secondary": true,
+        "accepted": 31
+      }
+    ],
+    "mismatches": 0
   },
   "cpu_split_attention_max_abs_vs_fp32_sdpa": {
     "0": {
@@ -223,34 +346,34 @@
   "match_after_reference_queries": 6720,
   "suffix_extend_match_us_262144_prompt": {
     "novel_4": {
-      "p50": 1.5,
-      "p90": 1.8,
-      "p99": 2.2
+      "p50": 1.1,
+      "p90": 1.7,
+      "p99": 2.3
     },
     "repeat_4": {
-      "p50": 1.1,
-      "p90": 1.2,
-      "p99": 2.5
+      "p50": 1.2,
+      "p90": 1.4,
+      "p99": 2.6
     },
     "novel_8": {
-      "p50": 2.1,
-      "p90": 2.4,
-      "p99": 3.0
+      "p50": 1.5,
+      "p90": 2.2,
+      "p99": 2.7
     },
     "repeat_8": {
-      "p50": 2.4,
-      "p90": 2.8,
-      "p99": 3.4
+      "p50": 1.6,
+      "p90": 1.9,
+      "p99": 3.3
     },
     "novel_16": {
-      "p50": 2.9,
-      "p90": 3.2,
-      "p99": 4.8
+      "p50": 1.8,
+      "p90": 2.0,
+      "p99": 3.5
     },
     "repeat_16": {
-      "p50": 3.2,
-      "p90": 3.5,
-      "p99": 3.9
+      "p50": 2.2,
+      "p90": 3.6,
+      "p99": 4.2
     }
   },
   "tip_graft_cases": 2574,
@@ -289,10 +412,10 @@
   ],
   "readback_bytes": 392,
   "graft_upload_bytes": 68,
-  "tests": 25,
+  "tests": 37,
   "torch_cuda_initialized": false,
   "python": "C:\\Users\\adyba\\unsloth_studio\\Scripts\\python.exe",
   "torch": "2.10.0+cu130",
-  "test_sha256": "3c56dc5b43c192d9b5aabad6a48e2e2e086ce1ddf288900c138d96783b36859f",
-  "engine_sha256": "e97cd72c415c29f44e223eec266bdf153c56cede10abd3d3f476d4bd4335e480"
+  "test_sha256": "e32dc47d5786a427a92dcba5069d4ef3690fd621609d42ac80448864a0f40661",
+  "engine_sha256": "28870524406317cb8416285a136ad31582e6296ce0dc955b321195c0445eedce"
 }

@@ -1,0 +1,19 @@
+{
+  "category_counts": {
+    "chrome": 30,
+    "engineering": 4,
+    "gimp": 4,
+    "libreoffice_calc": 3,
+    "libreoffice_impress": 3,
+    "libreoffice_writer": 6,
+    "media": 9,
+    "multi_apps": 15,
+    "os": 9,
+    "thunderbird": 3,
+    "vscode": 10,
+    "wps_excel": 12
+  },
+  "commit": "0a1aadad95aa79b00b3783e717d865089ab06e26",
+  "count": 108,
+  "sha256": "96e065b39f5dccf585ffcd9e85332edb9a3356dfe9438e7fc29eed967b82aa35"
+}

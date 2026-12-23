@@ -9,6 +9,7 @@ TAPS = (17, 34, 51)
 DFLASH2_TAPS = (0, 12, 24, 36, 48)
 LAYERS = 52
 STAGE = 32
+KV_HEADS = 2  # checkpoint num_key_value_heads, 16 query heads per KV head
 MAX_POSITION = 1048576
 NATIVE_M = (1, 2, 4, 6, 8, 12, 16, 24, 32)
 SUPPORTED_M = tuple(range(1, STAGE + 1))
@@ -21,16 +22,24 @@ def native_rows(m):
     return next(n for n in NATIVE_M if m <= n)
 
 
-def cache_layout(n):
+def cache_layout(max_seq_len, bf16_window: int = 0):
+    """Pure Q4 keeps the original packed proposals after the confirmed rows."""
+    n, window = index(max_seq_len), index(bf16_window)
     if not 1 <= n <= MAX_POSITION:
         raise ValueError("Capacity outside the model position range")
-    ring = (39, 2, WINDOW + STAGE, 128), torch.bfloat16
-    codes = (13, 2, n + STAGE, 64), torch.uint8
-    meta = (13, 2, n + STAGE, 8), torch.float16
-    return (ring, ring), (codes, meta, codes, meta)
+    if window < 0 or window % 32:
+        raise ValueError("bf16_window must be a nonnegative multiple of 32")
+    window = min(window, n)
+    pitch = n + STAGE if window == 0 else max(1, n - window)  # dummy if entirely BF16
+    ring = (39, KV_HEADS, WINDOW + STAGE, 128), torch.bfloat16
+    prefix = (13, KV_HEADS, window + STAGE, 128), torch.bfloat16
+    codes = (13, KV_HEADS, pitch, 64), torch.uint8
+    # Each of four gs=32 groups needs both an FP16 scale and an FP16 offset.
+    meta = (13, KV_HEADS, pitch, 8), torch.float16
+    return (ring, ring), (prefix, prefix, codes, meta, codes, meta)
 
 
-def storage(n, rows=STAGE, num_taps=len(TAPS)):
+def storage(max_seq_len, rows=STAGE, num_taps=len(TAPS), bf16_window: int = 0):
     """Live tensor payload. Excludes allocator rounding, graphs, driver and transient memory."""
     from math import prod
 
@@ -40,7 +49,9 @@ def storage(n, rows=STAGE, num_taps=len(TAPS)):
     num_taps = index(num_taps)
     if not 1 <= num_taps <= LAYERS:
         raise ValueError(f"Expected 1..{LAYERS} taps")
-    ring, packed = map(count, cache_layout(n))
+    ring, bank = cache_layout(max_seq_len, bf16_window)
+    ring, prefix, archive = count(ring), count(bank[:2]), count(bank[2:])
+    packed = prefix + archive
     # 64 FP32 frequencies, 209 FP32 norms and 210 packed matrices with
     # 128 bytes of weights and two FP16 parameters per group of 256.
     matrix_elements = 2 * VOCAB * DIM + LAYERS * DIM * (8704 + 4096 + 3 * FFN)
@@ -50,7 +61,8 @@ def storage(n, rows=STAGE, num_taps=len(TAPS)):
     # Per row: token, mask, padding mask, depth, ID, BF16 work and quantization.
     scratch = (arena + 4 + r * (8 + 3 * 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 8192)
                                 + FFN + 2 + 4 * (FFN // 256)))
-    return dict(model_bytes=model, swa_bytes=ring, global_bytes=packed, kv_bytes=ring + packed,
+    return dict(model_bytes=model, swa_bytes=ring, global_bf16_bytes=prefix, global_q4_bytes=archive,
+                global_bytes=packed, kv_bytes=ring + packed,
                 scratch_bytes=scratch, persistent_bytes=model + ring + packed + scratch)
 
 

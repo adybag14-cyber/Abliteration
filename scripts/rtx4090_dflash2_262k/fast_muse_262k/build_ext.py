@@ -26,7 +26,7 @@ EXPORTS = (
     "qkv_cache_262k_m_b1", "attention_swa_ring_tree_m_b1", "attention_global_q4_tree_m_b1",
     "prefill_write_q4_kv_b1", "gather_262k_b1", "residual_norm_quant_m_b1",
     "swiglu_quant_m_b1", "softcap_argmax_m_b1", "kv_commit_262k_b1",
-    "kv_commit_262k_gpu_b1",
+    "kv_commit_262k_gpu_b1", "set_imma_small_n_warps", "get_imma_small_n_warps",
 )
 
 
@@ -38,15 +38,24 @@ def check_diagnostics(log: str) -> None:
 
 def check_spills(log: str) -> int:
     check_diagnostics(log)
-    reports = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", log)
+    reports = re.findall(r"(\d+) bytes stack frame,\s*(\d+) bytes spill stores, (\d+) bytes spill loads", log)
     if (not reports or len(reports) != log.count("Compiling entry function")
-            or any(int(stores) or int(loads) for stores, loads in reports)):
-        raise RuntimeError("Incomplete PTXAS report or register spills, see compiler output")
-    print(f"PTXAS confirmed zero spills across {len(reports)} kernels", flush=True)
+            or any(any(map(int, report)) for report in reports)):
+        raise RuntimeError("Incomplete PTXAS report, stack frame or register spills, see compiler output")
+    print(f"PTXAS confirmed zero stack and zero spills across {len(reports)} kernels", flush=True)
     return len(reports)
 
 
-def check_sass(binary: Path, env: dict, *, detailed=False):
+def check_local_memory(sass, expected):
+    functions = re.findall(r"Function : (\S+)", sass)
+    if len(functions) != len(expected) or set(functions) != set(expected):
+        raise RuntimeError("SASS entry list differs from compiler reports")
+    if re.search(r"\b(?:LDL|STL)\b", sass):
+        raise RuntimeError("Unexpected SASS local memory access (LDL/STL)")
+    print(f"SASS verified 0 LDL and 0 STL across {len(functions)} kernels", flush=True)
+
+
+def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
     sass = subprocess.check_output([CUDA / "bin/cuobjdump.exe", "--dump-sass", binary],
                                    env=env, text=True)
     ptx = subprocess.check_output([CUDA / "bin/cuobjdump.exe", "--dump-ptx", binary],
@@ -54,6 +63,7 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
     if "arch = sm_89" not in sass or ".target sm_89" not in ptx:
         raise RuntimeError("Missing sm_89 device code or embedded PTX")
     entries = {entry.partition("(")[0].strip(): entry for entry in ptx.split(".entry ")[1:]}
+    check_local_memory(sass, entries if registers is None else registers)
     variants = []
     attention = {}
     softcap = []
@@ -79,8 +89,11 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
                 item.update(probability_transposes=pv.count("MOVM.16.MT88"))
                 if item["probability_transposes"] != 4:
                     raise RuntimeError(f"Unexpected global tile schedule: {item}")
-            if ((kind, stage) in attention or item["streaming_loads"] < 2 or item["tf32_mma"]
-                    or not item["exp2"] or item["block_barriers"] != 1
+            # Global has a publish barrier and a conditional reuse barrier.
+            # In narrow traffic the latter only runs on an archive path.
+            if ((kind, stage) in attention or item["streaming_loads"] < (4 if kind == "global_q4" else 2)
+                    or item["tf32_mma"] or not item["exp2"]
+                    or item["block_barriers"] != (2 if kind == "global_q4" else 1)
                     or item["key_matrices"] != 16 or item["key_matrices"] != item["value_matrices"]
                     or qk.count("HMMA.") != per_load * item["key_matrices"]
                     or pv.count("HMMA.") != per_load * item["value_matrices"]
@@ -99,11 +112,12 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
             continue
         loads = body.count("LDG.E.EF.128")
         dots = body.count("IDP.4A.U8.S8")
-        shape = re.search(r"gem([vm])_kernelILi(\d+)ELi(\d+)E", name)
+        shape = re.search(r"gem([vm])_kernelILi(\d+)ELi(\d+)E(?:Li(\d+)E)?", name)
         if not shape:
             raise RuntimeError(f"Could not identify projection shape in {name}")
         k = int(shape[2])
         m = int(shape[3]) if shape[1] == "m" else 1
+        warps = int(shape[4]) if m in IMMA_M else int(shape[3]) if m == 1 else 4
         # CUDA 13.1 cuobjdump prints IMMA.16832.S8.S8 with implicit S32.
         # Independently require explicit S32 inputs/outputs in this PTX entry.
         ops = re.findall(r"\bIMMA\.16832\.(?:S32\.)?S8\.S8(?=\s)", body)
@@ -122,16 +136,17 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
                 raise RuntimeError(f"Unexpected IMMA/S32 or correction counts in {name}: {mma}/{ffma}")
         elif body.count("IMMA.") or dots != loads * 8 * m or (m > 1 and ffma != 4):
             raise RuntimeError(f"Unexpected IDP.4A.U8.S8 / FFMA counts in {name}: {dots}/{ffma}")
-        found.add((m, k))
-        variants.append(dict(name=name, m=m, k=k, streaming_loads=loads, mixed_dp4a=dots,
+        found.add((m, k, warps))
+        variants.append(dict(name=name, m=m, k=k, warps=warps, streaming_loads=loads, mixed_dp4a=dots,
                              imma_s32=mma, imma_opcode=ops[0] if mma else None, fp32_fma=ffma,
                              candidate_passes=passes, async_code_copies=codes,
                              async_sum_copies=sums, shared_loads=shared))
-    expected = {(m, k) for m in DP4A_M + IMMA_M for k in (4096, 6656, 19968)}
-    if (found != expected or len(variants) != 28
-            or sum((v["m"], v["k"]) == (1, 6656) for v in variants) != 2):
-        raise RuntimeError(f"Expected 4 GEMV, 9 DP4A GEMM and 15 IMMA GEMM, got {len(variants)}")
-    print("SASS LDG.E.EF.128 in 28 projections, 13 IDP.4A.U8.S8 and 15 signed IMMA."
+    expected = {(m, k, w) for m in DP4A_M + IMMA_M for k in (4096, 6656, 19968)
+                for w in ((1, 2, 4) if m in IMMA_M else (8,) if m == 1 else (4,))}
+    expected.add((1, 6656, 4))
+    if found != expected or len(variants) != len(expected):
+        raise RuntimeError(f"Expected 4 GEMV, 9 DP4A GEMM and 45 IMMA GEMM, got {len(variants)}")
+    print("SASS LDG.E.EF.128 in 58 projections, 13 IDP.4A.U8.S8 and 45 signed IMMA."
           " PTX verified", IMMA_PTX, flush=True)
     if set(attention) != {(kind, s) for kind in ("global_q4", "swa_ring") for s in (16, 32)}:
         raise RuntimeError("Expected both 16- and 32-slot global and SWA kernels")
@@ -148,15 +163,15 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
 
 
 def check_resources(binary: Path, env: dict, registers: dict, *, detailed=False):
-    variants, packed, swa, softcap = check_sass(binary, env, detailed=True)
+    variants, packed, swa, softcap = check_sass(binary, env, detailed=True, registers=registers)
     for item in [*variants, packed, packed["wide"], swa, swa["wide"], *softcap]:
         used = int(registers[item["name"]])
-        limit = 80 if item is swa or item is swa["wide"] else 64
+        limit = 80 if item is swa or item is swa["wide"] or item is packed["wide"] else 64
         if used > limit:
             raise RuntimeError(f"Register budget exceeded: {item['name']} uses {used} > {limit}")
         item["registers"] = used
-    print("PTXAS projection registers by (M,K):",
-          sorted((v["m"], v["k"], v["registers"]) for v in variants), flush=True)
+    print("PTXAS projection registers by (M,K,warps):",
+          sorted((v["m"], v["k"], v["warps"], v["registers"]) for v in variants), flush=True)
     for kind, kernel in (("global", packed), ("SWA", swa)):
         print(f"PTXAS {kind} registers (16, 32):", kernel["registers"], kernel["wide"]["registers"],
               flush=True)
@@ -252,6 +267,8 @@ import {MODULE} as ext
 import torch
 assert pathlib.Path(ext.__file__).resolve() == pathlib.Path({out.name!r}).resolve()
 assert all(callable(getattr(ext, fn)) for fn in {EXPORTS!r})
+assert ext.get_imma_small_n_warps() == 4
+assert ext.GLOBAL_BATCH == 12
 assert not torch.cuda.is_initialized()
 print("Max global dynamic shared bytes =", ext.MAX_CARRY_BYTES)
 print("Wide global dynamic shared bytes =", ext.WIDE_GLOBAL_BYTES)
@@ -271,8 +288,8 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
     wide = int(re.search(r"Wide global dynamic shared bytes = (\d+)", installed)[1])
     if static_shared(packed) != 44544 or dynamic != 0:
         raise RuntimeError("Expected two 32-row global buffers, 16 staging rows and zero carry")
-    if (wide != 54272 or static_shared(packed["wide"]) != 0
-            or static_shared(swa) != 27136 or static_shared(swa["wide"]) != 36864):
+    if (wide != 56320 or static_shared(packed["wide"]) != 0
+            or static_shared(swa) != 27136 or static_shared(swa["wide"]) != 38912):
         raise RuntimeError("Unexpected wide global or SWA shared storage")
     receipt = {
         "torch": str(torch.__version__), "cuda_visible_devices": os.environ["CUDA_VISIBLE_DEVICES"],
@@ -280,6 +297,7 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
         "source_sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
         "binary_sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
         "kernels": kernels, "spill_stores_bytes": 0, "spill_loads_bytes": 0,
+        "stack_bytes": 0, "ldl_count": 0, "stl_count": 0,
         "compiler_errors": 0, "compiler_warnings": 0, "torch_cuda_initialized": torch.cuda.is_initialized(),
         "global_attention_shared_bytes": static_shared(packed),
         "global_attention_max_dynamic_bytes": dynamic,
@@ -301,6 +319,8 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
     }
     (HERE / "build_validation.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(f"Installed {out} ({out.stat().st_size:,} bytes)")
+    print(f"Audit passed for {kernels} kernels: 0 errors, 0 warnings, 0 spill bytes, "
+          "0 stack bytes, 0 LDL, 0 STL")
 
 
 if __name__ == "__main__":

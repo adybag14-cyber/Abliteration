@@ -3,13 +3,15 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ctypes
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,13 +46,31 @@ from fast_muse_262k.layout import (
     tree_layout, unpack_q4,
 )
 from fast_muse_262k.long_spec_engine import MuseGlimmer262KSpecEngine, cuda
-from muse_w4a8_engine import fractional_q4_qdq
+from muse_w4a8_engine import fractional_q4_qdq, rms_norm_fp32
 
 STATS = {}
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def triton_text(cubin, name):
+    """Read the kernel's ELF64 .text so nvdisasm can decode old Triton cubins
+    without attempting to translate their ELF metadata to CUDA 13 format.
+    """
+    assert cubin[:6] == b"\x7fELF\x02\x01"
+    table, = struct.unpack_from("<Q", cubin, 40)
+    stride, count, strings = struct.unpack_from("<HHH", cubin, 58)
+    def section(i):
+        key, offset, size = struct.unpack_from("<I20xQQ", cubin, table + i * stride)
+        return key, cubin[offset:offset+size]
+    names = section(strings)[1]
+    for i in range(count):
+        key, data = section(i)
+        if names[key:].split(b"\0", 1)[0] == b".text." + name.encode():
+            return data
+    raise AssertionError(f"Missing Triton kernel {name}")
 
 
 def run_interpreter():
@@ -60,24 +80,30 @@ def run_interpreter():
     store to inspect the accumulator before the interpreter's BF16 truncation.
     """
     assert os.environ["TRITON_INTERPRET"] == "1"
-    for packed in (True, False):
+    for packed, window in ((True, 0), (True, 64), (True, 88), (False, 0)):
         p, n = (53 if packed else 2171), 35
         end = p + n
         q = torch.zeros([n, 32, 128], dtype=torch.bfloat16)
         val = ((torch.arange(end)[:, None] % 7) + (torch.arange(128)[None, :] % 16) - 10).bfloat16()
+        val = torch.stack((val, val + 8))
         if packed:
-            kc, km = pack_q4(val)
+            bf = F.pad(val[:, :window], (0, 0, 0, STAGE), value=float("nan"))
+            kc, km = pack_q4(val[:, window:] if window < end else val[:, :1])
+            if window == 0:
+                kc = F.pad(kc, (0, 0, 0, STAGE), value=255)
+                km = F.pad(km, (0, 0, 0, STAGE), value=float("nan"))
         else:
-            kc = torch.full((WINDOW + STAGE, 128), float("nan"), dtype=torch.bfloat16)
-            kc[torch.arange(p - WINDOW, p) & 2047] = val[p-WINDOW:p]
+            bf = val[:, p:].contiguous()
+            kc = torch.full((2, WINDOW + STAGE, 128), float("nan"), dtype=torch.bfloat16)
+            kc[:, torch.arange(p - WINDOW, p) & 2047] = val[:, p-WINDOW:p]
             km = kc
         out = torch.zeros_like(q, dtype=torch.float32)
-        prefill._prefill_attention[(2, 1)](
-            q, val[p:], val[p:], kc, km, kc, km, out, p, n, kc.size(0), packed,
+        prefill._prefill_attention[(2, 17)](
+            q, bf, bf, kc, km, kc, km, out, p, n, kc.size(1), window, packed,
             prefill.BLOCK_M, prefill.BLOCK_N, num_warps=prefill.WARPS, num_stages=1)
-        want = torch.stack([val[(0 if packed else i+1-WINDOW):i+1].float().mean(0)
+        want = torch.stack([val[:, (0 if packed else i+1-WINDOW):i+1].float().mean(1)
                             for i in range(p, end)])
-        torch.testing.assert_close(out[:, 0], want, rtol=0, atol=0)
+        torch.testing.assert_close(out[:, [0, 16]], want, rtol=0, atol=0)
     assert not torch.cuda.is_initialized()
 
 
@@ -102,8 +128,9 @@ class Build(unittest.TestCase):
         self.assertEqual(report["swa_attention_shared_bytes"], 27136)
         self.assertEqual(report["wide_global_attention_shared_bytes"], 0)
         self.assertEqual(report["wide_global_attention_dynamic_bytes"], cuda.WIDE_GLOBAL_BYTES)
-        self.assertEqual(cuda.WIDE_GLOBAL_BYTES, 54272)
-        self.assertEqual(report["wide_swa_attention_shared_bytes"], 36864)
+        self.assertEqual(cuda.WIDE_GLOBAL_BYTES, 56320)
+        self.assertEqual(report["wide_swa_attention_shared_bytes"], 38912)
+        self.assertEqual(report["stack_bytes"] + report["ldl_count"] + report["stl_count"], 0)
         self.assertEqual(report["spill_stores_bytes"] + report["spill_loads_bytes"], 0)
         self.assertEqual(report["kernels"], len(report["registers"]))
         self.assertTrue(all(callable(getattr(cuda, name)) for name in build_ext.EXPORTS))
@@ -114,9 +141,10 @@ class Build(unittest.TestCase):
         self.assertEqual(softcap, report["softcap"])
         self.assertEqual(projections, report["projections"])
         self.assertTrue(all(v["registers"] <= 64 for v in projections))
-        self.assertEqual(len(projections), 28)
-        self.assertEqual({(v["m"], v["k"]) for v in projections if v["imma_s32"]},
-                         {(m, k) for m in (8, 12, 16, 24, 32) for k in (4096, DIM, FFN)})
+        self.assertEqual(len(projections), 58)
+        self.assertEqual({(v["m"], v["k"], v["warps"]) for v in projections if v["imma_s32"]},
+                         {(m, k, w) for m in (8, 12, 16, 24, 32) for k in (4096, DIM, FFN)
+                          for w in (1, 2, 4)})
         for v in projections:
             self.assertEqual(bool(v["mixed_dp4a"]), v["m"] <= 6)
             self.assertGreater(v["streaming_loads"], 0)
@@ -125,9 +153,9 @@ class Build(unittest.TestCase):
                 self.assertEqual(kernel["max_stage"], stage)
                 self.assertEqual((kernel["qk_mma"], kernel["pv_mma"]), (mma, mma))
                 self.assertEqual((kernel["bf16_mma"], kernel["tf32_mma"], kernel["block_barriers"]),
-                                 (2 * mma, 0, 1))
+                                 (2 * mma, 0, 2 if narrow is packed else 1))
                 self.assertGreaterEqual(kernel["streaming_loads"], 2)
-                self.assertLessEqual(kernel["registers"], regs)
+                self.assertLessEqual(kernel["registers"], 80 if stage == 32 else regs)
                 if narrow is packed:
                     self.assertEqual(kernel["probability_transposes"], 4)
         self.assertEqual(len(softcap), 2 * len(NATIVE_M))
@@ -137,6 +165,22 @@ class Build(unittest.TestCase):
         self.assertEqual((cuda.SPLITS, cuda.PART, cuda.STRIDE, cuda.STAGE), (128, 132, 2080, 32))
         STATS["binary_sha256"] = sha(binary)
         STATS["kernel_count"] = report["kernels"]
+
+    def test_warp_selector(self):
+        self.assertEqual(cuda.get_imma_small_n_warps(), 4)
+        with patch.object(sys, "argv", ["runner"]):
+            args = runner.options()
+        self.assertEqual((args.bf16_window, args.imma_small_n_warps), (0, 4))
+        STATS["defaults"] = dict(bf16_window=args.bf16_window, imma_small_n_warps=cuda.get_imma_small_n_warps())
+        self.addCleanup(cuda.set_imma_small_n_warps, 4)
+        for w in (1, 2, 4):
+            cuda.set_imma_small_n_warps(warps=w)
+            self.assertEqual(cuda.get_imma_small_n_warps(), w)
+            for invalid in (-1, 0, 3, 5, 8):
+                with self.assertRaises(ValueError):
+                    cuda.set_imma_small_n_warps(invalid)
+                self.assertEqual(cuda.get_imma_small_n_warps(), w)
+        self.assertFalse(torch.cuda.is_initialized())
 
     def test_reject_spills(self):
         for log in ("cl : warning C4101: unused", "ptxas warning : spills", "error: bad instruction"):
@@ -148,6 +192,12 @@ class Build(unittest.TestCase):
                     "0 bytes spill stores, 0 bytes spill loads"):
             with self.assertRaises(RuntimeError):
                 build_ext.check_spills(log)
+        for op in ("LDL", "STL.128"):
+            with self.assertRaises(RuntimeError):
+                build_ext.check_local_memory("Function : foo\n  " + op + " R1, [R2]", ["foo"])
+        with self.assertRaises(RuntimeError):
+            build_ext.check_spills("Compiling entry function\n4 bytes stack frame, "
+                                   "0 bytes spill stores, 0 bytes spill loads")
 
     def test_binding_guards(self):
         x = torch.zeros(1)
@@ -176,7 +226,7 @@ class Build(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=HERE) as tmp, patch.dict(os.environ, TRITON_CACHE_DIR=tmp):
             for packed in (False, True):
                 sig = ["*bf16"]*3 + (["*u8", "*fp16"]*2 if packed else ["*bf16"]*4)
-                sig += ["*bf16"] + ["i32"]*3 + ["constexpr"]*3
+                sig += ["*bf16"] + ["i32"]*4 + ["constexpr"]*3
                 src = ASTSource(fn, signature=dict(zip(fn.arg_names, sig, strict=True)),
                                 constexprs=dict(GLOBAL=packed, BM=prefill.BLOCK_M, BN=prefill.BLOCK_N),
                                 attrs={(i,): [["tt.divisibility", 16]] for i in range(8)})
@@ -189,9 +239,25 @@ class Build(unittest.TestCase):
                                          path, "-o", path.with_suffix(".cubin")], check=True,
                                         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 self.assertEqual(build_ext.check_spills(result.stdout), 1)
+                sass = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe", "--dump-sass",
+                                                path.with_suffix(".cubin")], text=True)
+                build_ext.check_local_memory(sass, [kernel.name])
+                self.assertNotIn(".TF32", sass)
+                native = path.with_name("triton.cubin")
+                native.write_bytes(kernel.asm["cubin"])
+                usage = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe",
+                                                 "--dump-resource-usage", native], text=True)
+                self.assertIn("STACK:0 SHARED:0 LOCAL:0", usage)
+                raw = path.with_suffix(".bin")
+                raw.write_bytes(triton_text(kernel.asm["cubin"], kernel.name))
+                native_sass = subprocess.check_output([build_ext.CUDA / "bin/nvdisasm.exe",
+                                                       "--binary", "SM89", raw], text=True)
+                self.assertIn("HMMA.16816.F32.BF16", native_sass)
+                self.assertNotRegex(native_sass, r"\b(?:LDL|STL|TF32)\b")
                 regs = int(re.search(r"Used (\d+) registers", result.stdout)[1])
-                stats["packed" if packed else "swa"] = dict(registers=regs, shared=kernel.metadata.shared,
-                                                            spill_stores=0, spill_loads=0)
+                stats["hybrid" if packed else "swa"] = dict(registers=regs, shared=kernel.metadata.shared,
+                                                          spill_stores=0, spill_loads=0, stack_bytes=0,
+                                                          ldl_count=0, stl_count=0)
         STATS["offline_triton_attention"] = stats
         self.assertFalse(torch.cuda.is_initialized())
 
@@ -202,7 +268,7 @@ class Build(unittest.TestCase):
                        env=dict(os.environ, TRITON_INTERPRET="1", OMP_NUM_THREADS="1"))
 
 
-def tile_slots(p, path, packed):
+def tile_slots(p, path, packed, window=None):
     """Address the physical bank exactly as the CUDA reader does, in split order."""
     width = cuda.GTILE if packed else 32
     last = p + len(path) - 1
@@ -220,16 +286,19 @@ def tile_slots(p, path, packed):
     live = slot <= last
     staged = boundary & (d >= 0) & (d < len(path))
     mapped = torch.where(staged, stage + torch.tensor(path)[d.clamp(0, len(path)-1)], slot)
+    if packed and window:
+        # Only hybrid staging has a second, serially committed ancestor view.
+        mapped += STAGE * (staged & (slot >= window) & (slot < last))
     return torch.where(live, mapped, stage + path[-1]).view(-1, width), live.view(-1, width)
 
 
-def tiled_cpu(q, k, v, p, path, packed):
+def tiled_cpu(q, k, v, p, path, packed, window=None):
     """CPU arithmetic model, including BF16 PV operands and FP32 split updates.
 
     CPU matmul and exp2 approximate HMMA and MUFU. Identical tile membership
     and order are tested separately.
     """
-    slots, live = tile_slots(p, path, packed)
+    slots, live = tile_slots(p, path, packed, window)
     num_tiles, width = slots.shape
     query = q.float()
     if packed:
@@ -284,8 +353,8 @@ def center4(words):
     return ((b + 0x78787878) ^ 0x80808080).int().contiguous().view(torch.int8)
 
 
-def imma_group_dots(codes, packed):
-    """CPU reconstruction of a 128-thread CTA from the PTX lane tables.
+def imma_group_dots(codes, packed, warps):
+    """CPU reconstruction of each 32-, 64- or 128-thread CTA from the PTX lane tables.
 
     Group is the batch dimension. Reconstruct the A, B and D registers
     independently of the dense dot-product oracle. Only the 16x32 @ 32x8
@@ -293,13 +362,20 @@ def imma_group_dots(codes, packed):
     """
     m, groups, _ = codes.shape
     n = len(packed)
-    warps = n // 8
+    if n > warps * 8:
+        return torch.cat([imma_group_dots(codes, tile, warps)
+                          for tile in packed.split(warps * 8)], -1)
+    assert n == warps * 8
     lane = torch.arange(32)
     r, c = lane // 4, lane % 4
-    # cp.async stores 16 bytes per lane, eight rows per iteration.
-    t = torch.arange(16*m)
+    # cp.async stores 16 bytes per lane, two rows per warp per iteration.
+    t = torch.arange(32*warps)
     staged = torch.empty(groups, m*16, 16, dtype=torch.int8)
-    staged[:, t ^ ((t // 16 % 2) * 4)] = codes.transpose(0, 1).reshape(groups, -1, 16)
+    src = codes.transpose(0, 1).reshape(groups, -1, 16)
+    for i in range(0, m, warps * 2):
+        addr = 16*i + t
+        addr = addr[addr < 16*m]
+        staged[:, addr ^ ((addr // 16 % 2) * 4)] = src[:, addr]
     weights = packed.view(torch.int32).view(warps, 8, groups, 8, 4).permute(2, 0, 1, 3, 4)
     sums = codes.sum(-1, dtype=torch.int32).T
     result = torch.empty(groups, m, n, dtype=torch.int32)
@@ -368,6 +444,7 @@ class Algebra(unittest.TestCase):
     def test_imma_m16n8k32_fragments(self):
         gen = torch.Generator().manual_seed(16832)
         counts = dict(group_int32=0, fp32=0, bf16=0)
+        differences = 0
         for k in (4096, DIM, FFN):
             n, groups = 32, k // 256
             q = torch.randint(16, (n, groups, 256), dtype=torch.uint8, generator=gen)
@@ -383,17 +460,19 @@ class Algebra(unittest.TestCase):
             # Independent uncentered per-token reference in native K order.
             ref = torch.stack([(q.int() * row.int()).sum(-1, dtype=torch.int32).T for row in x], 1)
             fp, bf = ordered_projection(ref, x, sc, off, act)
-            for m in (8, 12, 16, 24, 32):
-                d = imma_group_dots(x[:m], packed)
-                self.assertTrue(torch.equal(d, ref[:, :m]), (k, m))
+            for m, warps in ((m, w) for m in (8, 12, 16, 24, 32) for w in (1, 2, 4)):
+                d = imma_group_dots(x[:m], packed, warps)
+                differences += torch.count_nonzero(d != ref[:, :m]).item()
+                self.assertEqual(differences, 0, (k, m, warps))
                 actual, rounded = ordered_projection(d, x[:m], sc, off, act[:m])
-                self.assertTrue(torch.equal(actual.view(torch.int32), fp[:m].view(torch.int32)), (k, m))
-                self.assertTrue(torch.equal(rounded.view(torch.int16), bf[:m].view(torch.int16)), (k, m))
+                differences += torch.count_nonzero(actual.view(torch.int32) != fp[:m].view(torch.int32)).item()
+                differences += torch.count_nonzero(rounded.view(torch.int16) != bf[:m].view(torch.int16)).item()
+                self.assertEqual(differences, 0, (k, m, warps))
                 counts["group_int32"] += d.numel()
                 counts["fp32"] += actual.numel()
                 counts["bf16"] += rounded.numel()
         STATS["cpu_imma_vs_serial"] = dict(k=[4096, DIM, FFN], m=[8, 12, 16, 24, 32],
-                                           elements=counts, bit_mismatches=0)
+                                           warps=[1, 2, 4], elements=counts, bit_mismatches=differences)
 
     def test_long_global_cpu_stripes(self):
         """Exercise repeated full stripes and a final staged row at 4K and 262K."""
@@ -403,10 +482,11 @@ class Algebra(unittest.TestCase):
         q = torch.randn(16, 128, generator=g).bfloat16()
         # Populate the CPU bank in chunks to bound the Q4 encoder workspace.
         bank = torch.empty(2, 262145, 128, dtype=torch.bfloat16)
-        for dst in bank.split(4096, dim=1):
+        for i, dst in enumerate(bank.split(4096, dim=1)):
             k = torch.randn(dst[0].shape, generator=g)
             v = torch.empty_like(k).uniform_(-1, 1, generator=g)
-            dst.copy_(unpack_q4(*pack_q4(torch.stack((k, v)).bfloat16())))
+            raw = torch.stack((k, v)).bfloat16()
+            dst.copy_(raw if i < 2 or dst.size(1) == 1 else unpack_q4(*pack_q4(raw)))
         results = {}
         for p in (4096, 262144):
             actual = tiled_cpu(q, *bank, p, [0], True)
@@ -531,7 +611,7 @@ class Algebra(unittest.TestCase):
                     path = sorted((j for j in range(m) if mask >> j & 1), key=depths.__getitem__)
                     self.assertEqual(path[-1], i)
                     for p in (0, 1, 15, 16, 31, 32, 127, 2032, 2041, 2047, 2048, 2049,
-                              2200, 4093, 4096, 262144, 524288, 1048560):
+                              2200, 4093, 4096, 8187, 8192, 262144, 524288, 1048560):
                         end = p + len(path)
                         # Only the last tile and its predecessor may include staged rows
                         # in global attention. Check their split IDs even at the model limit.
@@ -561,30 +641,54 @@ class Algebra(unittest.TestCase):
         gen = torch.Generator().manual_seed(523)
         rng = random.Random(41204)
         query = torch.randn(STAGE, 16, 128, generator=gen).bfloat16()
-        data = torch.randn(2, WINDOW - 3 + STAGE, 128, generator=gen).bfloat16()
-        counts = {"swa": 0, "packed": 0}
-        # Keep the ring wrap case, then cross a full stripe of global tiles
-        # to exercise the second buffer and online rescaling within a split.
-        stripe = cuda.SPLITS * cuda.GTILE
-        for packed, p in ((False, WINDOW-3), (True, WINDOW-3), (True, stripe-3)):
-            if p == stripe-3:
-                data = torch.randn(2, p + STAGE, 128, generator=gen).bfloat16()
-            bank = unpack_q4(*pack_q4(data)) if packed else data
+        counts = {}
+        differences = 0
+        for p, window in ((WINDOW-3, None), (4093, 8192), (8187, 8192), (12317, 8192), (253, 0)):
+            packed = window is not None
+            data = torch.randn(2, p + STAGE, 128, generator=gen).bfloat16()
             stage = p if packed else WINDOW
-            physical = torch.full((2, stage+STAGE, 128), torch.nan, dtype=torch.bfloat16)
-            physical[:, :p] = bank[:, :p]
-            physical[:, stage:] = bank[:, p:]
+            prefix = data[:, :p].clone()
+            physical = torch.full((2, stage+2*STAGE, 128), torch.nan, dtype=torch.bfloat16)
+            physical[:, :p] = prefix
+            raw = data[:, p:]
+            if window == 0:
+                # Include a group whose metadata changes on a second quantization.
+                raw[1, :, :32] = -0.361328125
+                raw[1, :, 0], raw[1, :, 1] = -3.046875, 0.96875
+            physical[:, stage:stage+STAGE] = raw
+            if packed:
+                if p > window:
+                    physical[:, window:p] = unpack_q4(*pack_q4(data[:, window:p]))
+                    prefix[:, window:] = fractional_q4_qdq(prefix[:, window:], 32)
+                view = stage + STAGE if window else stage
+                physical[:, view:view+STAGE] = unpack_q4(*pack_q4(raw))
+                serial_archive = fractional_q4_qdq(raw, 32)
+                self.assertTrue(torch.equal(physical[:, view:view+STAGE].view(torch.int16),
+                                            serial_archive.view(torch.int16)))
+                self.assertFalse(torch.equal(raw, serial_archive))
+            key = f"p={p},window={window}"
+            counts[key] = 0
             for m in SUPPORTED_M:
-                order = rng.sample(range(m), m)
+                order = [m-1, *rng.sample(range(m-1), m-1)]
+                if m > 16:
+                    # The root in the second pass parents slot zero in the first.
+                    order.remove(0)
+                    order.insert(1, 0)
                 parents = [-1]*m
                 for i in range(1, m):
-                    parents[order[i]] = rng.choice(order[:i])
+                    parents[order[i]] = order[i-1] if i <= 9 else rng.choice(order[:i])
                 for masks, depths in (linear_layout(m), tree_layout(parents)):
                     for i, bits in enumerate(masks):
                         path = sorted((j for j in range(m) if bits >> j & 1), key=depths.__getitem__)
-                        y = tiled_cpu(query[i], *physical, p, path, packed)
+                        y = tiled_cpu(query[i], *physical, p, path, packed, window)
                         if packed:
-                            serial = torch.cat((bank[:, :p], bank[:, p+torch.tensor(path)]), 1)
+                            accepted = raw[:, path].clone()
+                            first_q4 = max(0, window - p)
+                            if window == 0:
+                                accepted = serial_archive[:, path]
+                            elif first_q4 < len(path) - 1:
+                                accepted[:, first_q4:-1] = serial_archive[:, path[first_q4:-1]]
+                            serial = torch.cat((prefix, accepted), 1)
                         else:
                             serial = physical.clone()
                             for d, slot in enumerate(path[:-1]):
@@ -592,12 +696,111 @@ class Algebra(unittest.TestCase):
                             serial[:, stage] = physical[:, stage+i]
                         ref = tiled_cpu(query[i], *serial, p+depths[i], [0], packed)
                         self.assertTrue(torch.isfinite(y).all())
-                        self.assertTrue(torch.equal(y.view(torch.int16), ref.view(torch.int16)),
-                                        (packed, m, path))
-                        counts["packed" if packed else "swa"] += y.numel()
-        STATS["cpu_bf16_vs_serial"] = dict(prefix=WINDOW-3, packed_prefixes=[WINDOW-3, stripe-3],
-                                          m=list(SUPPORTED_M), elements=counts,
-                                          layouts=["linear", "tree"], bit_mismatches=0)
+                        differences += torch.count_nonzero(y.view(torch.int16) != ref.view(torch.int16)).item()
+                        self.assertEqual(differences, 0, (p, window, m, path))
+                        counts[key] += y.numel()
+        STATS["cpu_bf16_vs_serial"] = dict(m=list(SUPPORTED_M), elements=counts,
+                                          layouts=["linear", "tree"], bit_mismatches=differences)
+
+    def test_wide_split_schedule(self):
+        """Follow the CTA's shared rows, pass order and FP32 split-output lifetime."""
+        source = (HERE / "muse_262k_cuda.cu").read_text()
+        for kind, splits in (("global_q4", "SPLITS"), ("swa_ring", "SWA_SPLITS")):
+            launch = f"attention_{kind}_tree_m_b1_kernel<STAGE><<<dim3({splits}, 2),"
+            self.assertIn(launch, source)
+        self.assertNotIn("blockIdx.z", source[source.index("struct Tile {"):source.index("struct Best {")])
+        stride = cuda.SPLITS * cuda.GTILE
+        batch = cuda.GLOBAL_BATCH
+        prefixes = (0, 31, 256, 1024, 2047, 4096, 8187, 8192, 12317, 262144, 524288)
+        reads = rows = resumes = 0
+        for m in range(17, STAGE + 1):
+            width = native_rows(m)
+            for p, window in product(prefixes, (0, 8192)):
+                # Include padded, isolated queries in the launch. Reversed
+                # chains force the root into the higher query group.
+                depths = [*reversed(range(m)), *([0] * (width - m))]
+                seen = []
+                for s in range(cuda.SPLITS):
+                    start = s * 32
+                    if start >= p + width:
+                        continue
+                    proposals = s in {p//32 % cuda.SPLITS, (p+width-1)//32 % cuda.SPLITS}
+                    limit = 3 if not proposals else 1 if window and p+width-1 > window else 2
+                    groups = (width - 1)//batch + 1
+                    direction, group = -1, groups - 1
+                    # State is the next absolute tile index. A resumed pass must
+                    # see every previous stripe exactly once, in ascending order.
+                    partial, resident, base = {}, {}, start
+                    while base < p + width:
+                        left = (p + width - base + stride - 1)//stride
+                        count = min(3, left) - int(limit < left <= 3)
+                        final = count == left
+                        self.assertTrue(1 <= count <= (limit if final else 3))
+                        tiles = [base+j*stride for j in range(count)]
+                        seen.extend(t for t in tiles if t < p)
+                        for turn in range(groups):
+                            if turn:
+                                group += direction
+                            self.assertTrue(0 <= group < groups)
+                            for cand in range(group*batch, min(width, (group+1)*batch)):
+                                last = p + depths[cand]
+                                if start > last:
+                                    continue
+                                if base == start:
+                                    state = start
+                                elif turn:
+                                    state = partial.pop(cand)
+                                    resumes += 1
+                                else:
+                                    state = resident.pop(cand)
+                                for t in tiles:
+                                    if t <= last:
+                                        self.assertEqual(state, t)
+                                        state += stride
+                                if final:
+                                    self.assertEqual(state, start + ((last-start)//stride + 1)*stride)
+                                    rows += 1
+                                elif turn < groups - 1:
+                                    partial[cand] = state
+                                else:
+                                    resident[cand] = state
+                        direction *= -1
+                        base += count * stride
+                    self.assertFalse(partial or resident)
+                self.assertEqual(sorted(seen), list(range(0, p, 32)))
+                reads += len(seen)
+                # Both query passes see the same ring tile. Validate the
+                # physical ring loader and candidate coverage separately.
+                ring_tiles = min(WINDOW//32, (p+width+31)//32)
+                loaders = [i for t in range(512) for i in range(t, 32*16, 512)]
+                self.assertEqual(sorted(loaders), list(range(32*16)))
+                self.assertEqual(sorted(c for w in range(16) for c in range(w, width, 16)),
+                                 list(range(width)))
+                for d in depths:
+                    active = min(cuda.SPLITS, (p+d+32)//32)
+                    self.assertEqual(active, len(range(0, min(p+d+1, stride), 32)))
+                    swa = (min(p+d+1, WINDOW)+31)//32
+                    self.assertEqual(swa, min(WINDOW//32, (p+d+32)//32))
+                    self.assertLessEqual(swa, ring_tiles)
+        self.assertGreater(resumes, 0)
+        STATS["wide_schedule"] = dict(prefixes=prefixes, windows=[0, 8192], physical_global_tiles=reads,
+                                      split_rows=rows, partial_resumes=resumes, duplicate_kv_tiles=0, grid_z=1)
+
+    def test_global_pair_order(self):
+        # Match the two 128-bit loads, B4 staging writes and Q4 byte_perm.
+        pairs = torch.arange(64).view(8, 8)
+        expected = pairs[:, [0, 2, 4, 6, 1, 3, 5, 7]]
+        x, y = pairs.chunk(2, -1)
+        confirmed = torch.stack((x[:, 0], x[:, 2], y[:, 0], y[:, 2],
+                                 x[:, 1], x[:, 3], y[:, 1], y[:, 3]), 1)
+        staged = torch.empty(64, dtype=torch.long)
+        lane = torch.arange(32)
+        offset = (lane >> 2) * 8 + (lane & 3)
+        staged[offset], staged[offset+4] = lane*2, lane*2+1
+        self.assertTrue(torch.equal(confirmed, expected))
+        self.assertTrue(torch.equal(staged.view(8, 8), expected))
+        self.assertEqual([int(x) for selector in ("0246", "1357") for x in selector],
+                         expected[0].tolist())
 
     def test_m16n8k8_tf32_fragments(self):
         """Reconstruct each PTX operand, including the QK-D to PV-B shuffles.
@@ -678,6 +881,8 @@ class Algebra(unittest.TestCase):
         # Exact half ties, irregular offsets, singletons, subnormal scales.
         whole[:, 6] = torch.tensor([0., 15., .5, 1.5, 2.5, 3.5, 14.5, 7.5]).repeat(16)
         whole[:, 7, 1:] = 0
+        whole[:, 8] = -0.361328125
+        whole[:, 8, 0], whole[:, 8, 1] = -3.046875, 0.96875
         for dtype in (torch.bfloat16, torch.float32):
             x = whole.to(dtype)
             codes, meta = pack_q4(x)
@@ -691,6 +896,18 @@ class Algebra(unittest.TestCase):
             diff = (actual.float() - want.float()).abs().max().item()
             self.assertEqual(diff, 0.)
             STATS[str(dtype)] = dict(elements=x.numel(), max_abs_diff=diff, bitwise_equal=True)
+            if dtype == torch.bfloat16:
+                # Negative control. The first round trip changes 0.96875 to
+                # 0.97265625. Repacking changes both scale and offset.
+                q2, z2 = pack_q4(actual)
+                again = unpack_q4(q2, z2)
+                self.assertEqual((actual[0, 8, 2].item(), again[0, 8, 2].item()),
+                                 (-0.369140625, -0.3671875))
+                self.assertFalse(torch.equal(meta[0, 8], z2[0, 8]))
+                STATS["repack_negative_control"] = dict(
+                    elements=x.numel(), changed_code_bytes=(codes != q2).sum().item(),
+                    changed_fp16_fields=(meta.view(torch.int16) != z2.view(torch.int16)).sum().item(),
+                    changed_bf16_values=(actual.view(torch.int16) != again.view(torch.int16)).sum().item())
 
     def test_every_ring_position(self):
         ring = [-1] * (WINDOW + STAGE)
@@ -774,15 +991,19 @@ class Algebra(unittest.TestCase):
                 if name.startswith(("lm_head.", "model.language_model.")):
                     start, end = desc["data_offsets"]
                     total += (end-start) * (2 if name.endswith("norm.weight") else 1)
-        for n, packed, budget in ((262144, 1090652160, 15.5), (524288, 2181171200, 16.6)):
+        for n, hybrid, budget in ((262144, 1165918208, 15.5), (524288, 2256437248, 16.6)):
             s = storage(n)
             self.assertEqual(s["model_bytes"], total)
             self.assertEqual(s["swa_bytes"], 83066880)
-            self.assertEqual(s["global_bytes"], packed)
-            self.assertEqual(s["kv_bytes"], 83066880 + packed)
+            self.assertEqual(s["global_bf16_bytes"], 13*2*STAGE*2*128*2)
+            self.assertEqual(s["global_q4_bytes"], 13*2*(n+STAGE)*2*(64+8*2))
+            self.assertEqual(s["kv_bytes"], 83066880 + s["global_bf16_bytes"] + s["global_q4_bytes"])
+            self.assertEqual(storage(n, bf16_window=8192)["global_bytes"], hybrid)
             self.assertLess(s["persistent_bytes"]/GIB, budget)
             self.assertEqual(s["persistent_bytes"], total + s["kv_bytes"] + s["scratch_bytes"])
             STATS[str(n)] = {**s, "persistent_gib": s["persistent_bytes"]/GIB}
+        for n in (1, 31, 32, 1048576):
+            self.assertEqual(cache_layout(n)[1][2][0][-2], n + STAGE)
         for invalid in (0, 1048577):
             with self.assertRaises(ValueError):
                 cache_layout(invalid)
@@ -805,9 +1026,12 @@ def controller(p=2047, taps=TAPS, save_logits=True):
     spec._hidden = torch.zeros(STAGE, len(taps), DIM, dtype=torch.bfloat16)
     spec._ids = torch.arange(STAGE)
     spec.ring = tuple(torch.arange(WINDOW + STAGE).view(1, 1, -1, 1) for _ in range(2))
-    spec.packed = tuple(torch.arange(2200 + STAGE).view(1, 1, -1, 1) for _ in range(4))
+    spec.bf16_window, spec.q4_cap = 2200, 0
+    spec.packed = tuple(torch.arange(2200 + STAGE).view(1, 1, -1, 1) for _ in range(2))
+    spec.packed += tuple(torch.zeros(1, 1, 1, 1) for _ in range(4))
     spec.graphs = {m: Mock() for m in SUPPORTED_M}
     spec._native_graphs = {}
+    spec._imma_warps = cuda.get_imma_small_n_warps()
     return spec
 
 
@@ -856,18 +1080,19 @@ class Controller(unittest.TestCase):
 
     def test_commit_tree_gpu(self):
         """Exercise the real controller with an in-memory stand-in for the two launches."""
-        def commit(ring, packed, pos, slots, count, advance):
+        def commit(ring, packed, pos, slots, count, advance, *, capacity):
             # The stand-in alone inspects CPU values. Cover both layouts,
             # partial paths, a ring wrap, a short vector and an empty path.
             p, n = int(pos.numpy()[0]), int(count.numpy().reshape(-1)[0])
             cap = packed[0].size(2) - STAGE
+            self.assertEqual(capacity, cap)
             if not 0 < n <= min(len(slots), STAGE) or not 0 <= p <= cap - n:
                 return
             src = slots[:n].long()
             if ((src < 0) | (src >= STAGE)).numpy().any():
                 return
             dst = torch.arange(p, p + n)
-            for bank, index in ((ring, dst % WINDOW), (packed, dst)):
+            for bank, index in ((ring, dst % WINDOW), (packed[:2], dst)):
                 for t in bank:
                     t.index_copy_(2, index, t[:, :, -STAGE:].index_select(2, src))
             if advance:
@@ -890,10 +1115,11 @@ class Controller(unittest.TestCase):
                     self.assertEqual(spec.position, WINDOW - 1 + m)
                 self.assertEqual(spec.pos, spec.pos_buf.item())
                 self.assertTrue(native.call_args.args[-1])
+                self.assertEqual(native.call_args.kwargs["capacity"], spec.max_seq_len)
                 self.assertEqual(native.call_args.args[3].data_ptr(), slots.data_ptr())
                 self.assertIs(native.call_args.args[4], count)
                 dst = torch.arange(WINDOW - 1, WINDOW - 1 + m)
-                for t in (*spec.ring, *spec.packed):
+                for t in (*spec.ring, *spec.packed[:2]):
                     stage = t.size(2) - STAGE
                     self.assertTrue(torch.equal(t[0, 0, dst % stage, 0], stage + slots[:m].long()))
                 with self.assertRaises(RuntimeError):
@@ -915,7 +1141,8 @@ class Controller(unittest.TestCase):
                             (slots, count, 33), (slots[:2], count, 3), (slots, count, count)):
                 with self.assertRaises(ValueError):
                     spec.commit_tree_gpu(s, c, h)
-            spec.max_seq_len = spec.pos
+            spec._position = spec.max_seq_len
+            spec.pos_buf.fill_(spec.max_seq_len)
             with self.assertRaises(ValueError):
                 spec.commit_tree_gpu(slots, count, 32)
             spec.commit_tree_gpu(slots, count.new_zeros(1), 0)
@@ -1157,7 +1384,10 @@ class Controller(unittest.TestCase):
                 spec = MuseGlimmer262KSpecEngine(ref, cap, supported_m=tuple(range(1, size + 1)))
             self.assertEqual(spec.kv_bytes, storage(cap)["kv_bytes"])
             self.assertEqual(spec.scratch_bytes, storage(cap, rows=size)["scratch_bytes"])
-            self.assertEqual(spec._kv[3][0].shape, (2, cap + STAGE, 64))
+            self.assertEqual((spec.bf16_window, spec.q4_cap), (0, cap))
+            self.assertEqual(spec._kv[3][0].shape, (2, STAGE, 128))
+            self.assertEqual(spec._kv[3][2].shape, (2, cap + STAGE, 64))
+            self.assertEqual(spec._kv[3][3].shape, (2, cap + STAGE, 8))
             self.assertEqual(spec._kv[0][0].shape, (2, WINDOW + STAGE, 128))
             self.assertIsNone(ref.layers[0].k_cache)
         for m in NATIVE_M:
@@ -1209,7 +1439,14 @@ class Controller(unittest.TestCase):
                         self.assertIsNone(tap)
 
     def test_capture_restores_pending(self):
+        for window in (0, 8192):
+            with self.subTest(window=window):
+                self.check_capture_restores_pending(window)
+
+    def check_capture_restores_pending(self, window):
         spec = controller()
+        spec.bf16_window = min(window, spec.max_seq_len)
+        spec.packed = tuple(t.fill_(11)[None] for t in cpu_global(spec.max_seq_len, window))
         spec.verify_step(*runner.inputs([5, 6, 7, 8], [-1, 0, 0, 2], "cpu"))
         spec.graphs = {}
         spec._capture_stream = Mock()
@@ -1218,7 +1455,8 @@ class Controller(unittest.TestCase):
         saved = [t.clone() for t in state]
 
         def warmup(m):
-            for t in (*spec.ring, *spec.packed):
+            staged = spec.packed if window == 0 else spec.packed[:2]
+            for t in (*spec.ring, *staged):
                 t[:, :, -STAGE:].fill_(27)
             spec.logits.fill_(99)
             spec._hidden.fill_(88)
@@ -1241,28 +1479,375 @@ class Controller(unittest.TestCase):
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(state, saved)))
         self.assertEqual(spec._pending, 4)
 
+    def test_graph_warp_selector(self):
+        spec = controller()
+        spec._native_graphs = {m: spec.graphs[m] for m in NATIVE_M}
+        small = spec.graphs[6]
+        self.addCleanup(cuda.set_imma_small_n_warps, spec._imma_warps)
+        for warps in (1, 2, 4):
+            cuda.set_imma_small_n_warps(warps)
+            fresh = Mock()
+            def recapture(sizes):
+                self.assertEqual(sizes, (7,))
+                self.assertEqual(set(spec._native_graphs), {1, 2, 4, 6})
+                self.assertEqual(set(spec.graphs), set(range(1, 7)))
+                spec.graphs[7] = spec._native_graphs[8] = fresh
+            with patch.object(spec, "capture_graphs", side_effect=recapture) as capture:
+                self.assertIs(spec._graph(7), fresh)
+                self.assertIs(spec._graph(7), fresh)
+                capture.assert_called_once()
+                self.assertIs(spec._graph(6), small)
+
+
+def cpu_global(capacity, window):
+    return tuple(torch.empty(shape[1:], dtype=dtype) for shape, dtype in cache_layout(capacity, window)[1])
+
+
+@contextmanager
+def host_global_kv():
+    """Compile the actual QKV and commit bodies as x64 CPU functions without linking CUDA."""
+    from _ctypes import FreeLibrary
+    from fast_muse_262k.build_ext import MSVC, KIT, SDK, CUDA
+
+    src = (HERE / "muse_262k_cuda.cu").read_text()
+
+    def section(begin, end):
+        start = src.index(begin)
+        return src[start:src.index(end, start)]
+
+    # Replay a warp to resolve one additional shuffle per pass. K has five
+    # RMS shuffles and six for min/max. The twelfth pass sees all results.
+    cpp = r"""
+#include <cstdint>
+#include <cmath>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+struct Index { int x, y; } blockIdx, threadIdx;
+int site;
+float __shfl_xor_sync(unsigned, float x, int delta) {
+    static float slots[16][32];
+    float* row = slots[site++];
+    int lane = threadIdx.x & 31;
+    row[lane] = x;
+    return row[lane ^ delta];
+}
+float __fdiv_rn(float a, float b) { return a/b; }
+float __fmul_rn(float a, float b) { return a*b; }
+float __fadd_rn(float a, float b) { return a+b; }
+float rsqrtf(float a) { return float(1.0/std::sqrt(double(a))); }
+"""
+    cpp += section("using bf =", "struct Path {")
+    cpp += section("constexpr unsigned FULL", "template<int Threads, bool Max>")
+    cpp += section("struct Encoded4 {", "\nvoid qkv(cudaStream_t s,")
+    cpp += section("__device__ __forceinline__ void confirm_global", "__global__ void prefill_write")
+    cpp += section("__device__ __forceinline__ void copy_slot", "__global__ void kv_commit_262k_b1_kernel")
+    cpp += r"""
+extern "C" __declspec(dllexport) void run(void** t, int w, int pitch, int n,
+                                         const bf* raw, int p, const int* path) {
+    Cache kv{(bf*)t[0], (bf*)t[1], (uint4*)t[2], (uint4*)t[3], (uint4*)t[4], (uint4*)t[5],
+             w + pitch - (w ? 0 : STAGE), w, pitch, nullptr, nullptr};
+    if (raw) {
+        blockIdx.x = 8;  // K0, K1, V0, V1
+        for (blockIdx.y = 0; blockIdx.y < n; ++blockIdx.y)
+            for (int warp = 0; warp < 4; ++warp)
+                for (int pass = 0; pass < 12; ++pass)
+                    for (int lane = 0; lane < 32; ++lane) {
+                        site = 0;
+                        threadIdx.x = warp*32 + lane;
+                        qkv_cache_262k_m_b1_kernel<true>(raw, nullptr, nullptr, kv, nullptr, nullptr);
+                    }
+    } else {
+        for (blockIdx.x = 39*2; blockIdx.x < LAYERS*2; ++blockIdx.x)
+            for (blockIdx.y = 0; blockIdx.y < 2; ++blockIdx.y)
+                for (int dst = 0; dst < n; ++dst)
+                    for (int pass = 0; pass < (w ? 7 : 1); ++pass)
+                        for (int lane = 0; lane < 32; ++lane) {
+                            site = 0;
+                            threadIdx.x = dst*32 + lane;
+                            copy_slot(kv, p, dst, path[dst]);
+                        }
+    }
+}
+"""
+    cc = MSVC / "bin/Hostx64/x64"
+    inc = [MSVC / "include", KIT / "Include" / SDK / "ucrt", CUDA / "include"]
+    libs = [MSVC / "lib/x64", *(KIT / "Lib" / SDK / d / "x64" for d in ("ucrt", "um"))]
+    env = dict(os.environ, INCLUDE=os.pathsep.join(map(str, inc)), LIB=os.pathsep.join(map(str, libs)))
+
+    def args(bank):
+        pointers = (ctypes.c_void_p * 6)(*(t.data_ptr() for t in bank))
+        return pointers, bank[0].size(-2) - STAGE, bank[2].size(-2)
+
+    def stage(bank, raw):
+        for i, layer in enumerate(raw):
+            dll.run(*args([t[i] for t in bank]), len(layer), ctypes.c_void_p(layer.data_ptr()), 0, None)
+
+    def commit(bank, p, slots):
+        path = (ctypes.c_int * len(slots))(*slots.tolist())
+        dll.run(*args(bank), len(slots), None, p, path)
+
+    with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+        (Path(tmp) / "probe.cpp").write_text(cpp.replace("#pragma unroll", ""), encoding="utf-8")
+        subprocess.run([cc / "cl.exe", "/nologo", "/O2", "/LD", "/MD", "/EHsc", "/std:c++17",
+                        "/utf-8", "/fp:precise", "/WX", "probe.cpp"], env=env, cwd=tmp, check=True)
+        dll = ctypes.CDLL(str(Path(tmp) / "probe.dll"))
+        dll.run.restype = None
+        try:
+            yield stage, commit
+        finally:
+            FreeLibrary(dll._handle)
+
+
+def cpu_stage_global(bank, k, v):
+    """Model qkv_cache after K normalization, including the private packed tail."""
+    n = k.size(-2)
+    window = bank[0].size(-2) - STAGE
+    for i, data in enumerate((k, v)):
+        if window == 0:
+            encoded = pack_q4(data)
+            for dst, part in zip(bank[2+2*i:4+2*i], encoded):
+                base = dst.size(-2) - STAGE
+                dst[..., base:base+n, :].copy_(part)
+            data = unpack_q4(*encoded)
+        bank[i][..., window:window+n, :].copy_(data)
+
+
+def cpu_commit_global(bank, p, slots):
+    if bank[0].size(-2) == STAGE:
+        for t in bank[2:]:
+            t[..., p:p+len(slots), :].copy_(t[..., -STAGE:, :].index_select(-2, slots))
+    else:
+        cpu_write_global(bank, p, *(t[:, -STAGE:].index_select(1, slots) for t in bank[:2]))
+
+
+def cpu_write_global(bank, p, k, v):
+    window = bank[0].size(1) - STAGE
+    n = k.size(1)
+    copied = min(n, max(0, window-p))
+    for i, x in enumerate((k, v)):
+        if copied:
+            bank[i][:, p:p+copied].copy_(x[:, :copied])
+        if n > copied:
+            for target, packed in zip(bank[2+i*2:4+i*2], pack_q4(x[:, copied:])):
+                target[:, p+copied-window:p+n-window].copy_(packed)
+
+
+def cpu_read_global(bank, start, end):
+    window = bank[0].size(1) - STAGE
+    parts = []
+    for i in range(2):
+        x = bank[i][:, start:min(end, window)]
+        if end > window:
+            archive = (t[:, max(0, start-window):end-window] for t in bank[2+i*2:4+i*2])
+            x = torch.cat((x, unpack_q4(*archive)), 1)
+        parts.append(x)
+    return tuple(parts)
+
 
 class Runner(unittest.TestCase):
-    @staticmethod
-    def attention_controller():
+    def test_q4_stage_and_serial_commit(self):
+        """All 13 layers and two heads. Compare permuted paths to one-row commits."""
+        with host_global_kv() as (stage, commit):
+            self.check_q4_stage_and_serial_commit(stage, commit)
+
+    def check_q4_stage_and_serial_commit(self, stage, commit):
+        gen = torch.Generator().manual_seed(6214)
+        cap = STAGE + 3
+        bank = tuple(torch.full(shape, 17, dtype=dtype) for shape, dtype in cache_layout(cap)[1])
+        serial = tuple(t.clone() for t in bank)
+        raw = torch.randn(13, STAGE, 8704, generator=gen).bfloat16()
+        raw[:, :, 4352:4384] = -0.361328125
+        raw[:, :, 4352], raw[:, :, 4353] = -3.046875, 0.96875
+        raw[0, :, 4384:4416] = torch.tensor([0., 15., .5, 1.5, 2.5, 3.5, 14.5, 7.5]).repeat(4)
+        raw[1, :, 4384:4416] *= 1e-7
+        # Capture exactly the same pre-Q4 K as the kernel. CPU RMSNorm can
+        # reduce in a different order, independently of the Q4 operation.
+        hybrid = tuple(torch.empty(shape, dtype=dtype) for shape, dtype in cache_layout(8187+STAGE, 8192)[1])
+        stage(hybrid, raw)
+        k, v = (t[:, :, -STAGE:].clone() for t in hybrid[:2])
+        self.assertTrue(torch.equal(v, raw[:, :, 4352:4608].view(13, STAGE, 2, 128).transpose(1, 2)))
+        expected = [fractional_q4_qdq(x, 32) for x in (k, v)]
+        # A serial verifier only ever writes slot zero.
+        for j in range(STAGE):
+            stage(serial, raw[:, j:j+1])
+            commit(serial, 3+j, torch.tensor([0]))
+        elements = 0
+        for m in SUPPORTED_M:
+            # Root at the highest slot, including bit 31. Permute the remaining chain.
+            path = torch.cat((torch.tensor([m-1]), torch.randperm(m-1, generator=gen)))
+            order = path.argsort()
+            for t in bank:
+                t.fill_(17)
+            stage(bank, raw.index_select(1, order))
+            self.assertTrue(all((t[:, :, :cap] == 17).all() for t in bank[2:]))
+            proposal = [t.index_select(2, path) for t in bank[:2]]
+            for staged, ref in zip(proposal, expected):
+                self.assertTrue(torch.equal(staged.view(torch.int16), ref[:, :, :m].view(torch.int16)))
+            commit(bank, 3, path)
+            commit(hybrid, 8187, path)
+            for i, (data, staged) in enumerate(zip((k, v), proposal)):
+                dst = bank[2+2*i:4+2*i]
+                committed = [t[:, :, 3:3+m] for t in dst]
+                for t, part, want in zip(dst, committed, pack_q4(data[:, :, :m])):
+                    tail = t[:, :, cap:].index_select(2, path)
+                    self.assertTrue(torch.equal(tail.view(torch.uint8), want.view(torch.uint8)))
+                    self.assertTrue(torch.equal(part.view(torch.uint8), want.view(torch.uint8)))
+                self.assertTrue(torch.equal(unpack_q4(*committed).view(torch.int16), staged.view(torch.int16)))
+                elements += staged.numel()
+                prefix = data.index_select(2, path[:5])
+                confirmed = hybrid[i][:, :, 8187:8187+min(m, 5)]
+                self.assertTrue(torch.equal(confirmed.view(torch.int16), prefix.view(torch.int16)))
+                if m > 5:
+                    suffix = pack_q4(data.index_select(2, path[5:]))
+                    for t, want in zip(hybrid[2+2*i:4+2*i], suffix):
+                        self.assertTrue(torch.equal(t[:, :, :m-5].view(torch.uint8), want.view(torch.uint8)))
+            for t, one in zip(bank[2:], serial[2:]):
+                self.assertTrue(torch.equal(t[:, :, :3+m].view(torch.uint8), one[:, :, :3+m].view(torch.uint8)))
+                self.assertTrue((t[:, :, 3+m:cap] == 17).all())
+        STATS["cpu_q4_stage"] = dict(backend="MSVC x64 warp emulation", m=list(SUPPORTED_M),
+                                      layers=13, kv_heads=2, elements=elements, hybrid_boundary_byte_mismatches=0,
+                                      meta_qdq_bit_mismatches=0, committed_bf16_bit_mismatches=0,
+                                      serial_packed_byte_mismatches=0)
+
+    def test_archive_parity_harness(self):
+        """Exercise DFS rewind, permutation and host/device commits with CPU tensors."""
+        for window in (0, 8192):
+            with self.subTest(window=window):
+                self.check_archive_parity(window)
+
+    def check_archive_parity(self, window):
         spec = controller()
+        spec.max_seq_len, spec.bf16_window = 25000, window
+        spec.q4_cap = spec.max_seq_len - spec.bf16_window
+        spec.packed = tuple(t[None] for t in cpu_global(spec.max_seq_len, spec.bf16_window))
+        spec.k_bf16, spec.v_bf16, spec.k_q4, spec.k_meta, spec.v_q4, spec.v_meta = spec.packed
+        spec.ring = tuple(t.bfloat16() for t in spec.ring)
+        spec._hidden = torch.empty(STAGE, 1, 4, dtype=torch.bfloat16)
+
+        def replay():
+            # Use both token and absolute depth so reversing outputs without
+            # reversing the corresponding masks would fail the oracle.
+            ids = (spec._tokens + spec._depth + spec.pos_buf) % spec._logits.size(1)
+            spec._ids.copy_(ids)
+            spec._logits.zero_().scatter_(1, ids[:, None], 1.)
+            spec._hidden.copy_(ids[:, None, None])
+            for data in spec.ring:
+                data[0, 0, -STAGE:, 0] = ids
+            k = (ids[:, None] + torch.arange(128)/31).bfloat16().expand(2, -1, -1)
+            cpu_stage_global([t[0] for t in spec.packed], k, k + 1)
+
+        def host(ring, packed, pos, slots):
+            p = int(pos)
+            for t in ring:
+                t[:, :, (p + torch.arange(len(slots))) % WINDOW] = t[:, :, -STAGE:][:, :, slots]
+            cpu_commit_global([x[0] for x in packed], p, torch.tensor(slots))
+
+        def device(ring, packed, pos, slots, count, advance, *, capacity):
+            self.assertLessEqual(int(pos+count), capacity)
+            host(ring, packed, pos, slots[:int(count)].tolist())
+            if advance:
+                pos.add_(count)
+
+        for graph in spec.graphs.values():
+            graph.replay.side_effect = replay
+        with patch.object(cuda, "kv_commit_262k_b1", side_effect=host), \
+                patch.object(cuda, "kv_commit_262k_gpu_b1", side_effect=device):
+            results = runner.archive_parity(spec)
+        self.assertEqual({row["ctx"] for row in results}, {max(0, window-5), 24589})
+        self.assertEqual(spec.pos, 24589 + 12)
+        self.assertEqual(len(results), 4*(STAGE+2))
+        self.assertTrue(all(row["passed"] for row in results))
+
+    def test_hybrid_layout_and_commit(self):
+        for bad in (-32, -1, 1, 31, 33, 8191):
+            with self.assertRaises(ValueError):
+                cache_layout(1024, bad)
+            with self.assertRaises(ValueError):
+                storage(1024, bf16_window=bad)
+        gen = torch.Generator().manual_seed(5239)
+        checks = []
+        for cap, requested, p in ((19, 8192, 7), (8192, 8192, 8180), (8193, 8192, 8181),
+                                  (8224, 8192, 8187), (8224, 8192, 8185),
+                                  (16400, 8192, 16388), (64, 0, 0), (2048, 0, 2036)):
+            w = min(requested, cap)
+            pitch = cap + STAGE if w == 0 else max(1, cap-w)
+            layout = cache_layout(max_seq_len=cap, bf16_window=requested)[1]
+            self.assertEqual(layout, (((13, 2, w+STAGE, 128), torch.bfloat16),)*2 +
+                             (((13, 2, pitch, 64), torch.uint8), ((13, 2, pitch, 8), torch.float16))*2)
+            bank = cpu_global(cap, requested)
+            for t in bank:
+                t.fill_(21)
+            k, v = torch.randn(2, 2, p+STAGE, 128, generator=gen).bfloat16()
+            cpu_write_global(bank, 0, k[:, :p], v[:, :p])
+            cpu_stage_global(bank, k[:, p:], v[:, p:])
+            before = [t.clone() for t in bank]
+            slots = torch.tensor([31, 0, 19, 3, 24, 5, 15, 16, 2, 30, 1, 6])
+            chosen = [t[:, p:].index_select(1, slots) for t in (k, v)]
+            cpu_commit_global(bank, p, slots)
+            serial = [t.clone() for t in before]
+            for j, slot in enumerate(slots.tolist()):
+                for i in range(2):
+                    raw = (k, v)[i][:, p+slot]
+                    if p+j < w:
+                        serial[i][:, p+j] = raw
+                    else:
+                        code, meta = pack_q4(raw)
+                        serial[2+2*i][:, p+j-w] = code
+                        serial[3+2*i][:, p+j-w] = meta
+            for got, ref in zip(bank, serial):
+                self.assertTrue(torch.equal(got.view(torch.uint8), ref.view(torch.uint8)))
+            for i, actual in enumerate(cpu_read_global(bank, 0, p+len(slots))):
+                ref = torch.cat(((k, v)[i][:, :p], chosen[i]), 1)
+                if ref.size(1) > w:
+                    ref[:, w:] = fractional_q4_qdq(ref[:, w:], 32)
+                self.assertTrue(torch.equal(actual.view(torch.int16), ref.view(torch.int16)))
+                self.assertTrue(torch.equal(bank[i][:, w:], before[i][:, w:]))
+            if w == cap:
+                self.assertTrue(all(torch.equal(t, orig) for t, orig in zip(bank[2:], before[2:])))
+            checks.append(dict(capacity=cap, window=w, prefix=p, count=len(slots)))
+        STATS["hybrid_commit"] = dict(cases=checks, bit_mismatches=0)
+
+    @staticmethod
+    def attention_controller(window):
+        spec = controller()
+        spec.bf16_window = window
         spec._kv = [tuple(torch.empty(2, WINDOW + STAGE, 128, dtype=torch.bfloat16) for _ in range(2)), None, None,
-                    tuple(torch.empty(2, 4096 + STAGE, width, dtype=dtype)
-                          for width, dtype in ((64, torch.uint8), (8, torch.float16))*2)]
+                    cpu_global(16384, spec.bf16_window)]
         spec._act = (torch.empty(STAGE*4096, dtype=torch.int8), torch.empty(STAGE, dtype=torch.half),
                      torch.empty(STAGE*16, dtype=torch.int32))
         spec._arena = None
         return spec
 
+    def test_global_stage_oracle(self):
+        """The runner must reject raw BF16 self and re-encoded metadata in pure Q4."""
+        spec = self.attention_controller(0)
+        spec._q = spec._og = None
+
+        def stage(raw, bank, *unused):
+            k = rms_norm_fp32(raw[:, 4096:4352].view(-1, 2, 128), None, 1e-5).transpose(0, 1)
+            v = raw[:, 4352:4608].view(-1, 2, 128).transpose(0, 1)
+            cpu_stage_global(bank, k, v)
+            if fault == "raw":
+                bank[1].copy_(v)
+            elif fault == "repack":
+                bank[5][:, -STAGE:].copy_(pack_q4(bank[1])[1])
+
+        with patch.object(cuda, "qkv_cache_262k_m_b1", stage):
+            for fault in (None, "raw", "repack"):
+                self.assertEqual(runner.global_stage_check(spec)["passed"], fault is None)
+
     def test_bf16_attention_model(self):
         """Run the bounded CPU model on the same banks and inputs as the SDPA diagnostic."""
-        spec = self.attention_controller()
 
         def model(q, og, bank, pos, mask, depth, codes, scales, sums, scratch, output):
-            p, packed = pos.item(), len(bank) == 4
+            p, packed = pos.item(), len(bank) == 6
             if packed:
-                raw = [torch.cat((t[:, :p], t[:, -STAGE:]), 1) for t in bank]
-                k, v = unpack_q4(*raw[:2]), unpack_q4(*raw[2:])
+                def rows(x, stage):
+                    parts = [x, stage]
+                    if spec.bf16_window:
+                        parts.append(unpack_q4(*pack_q4(stage)))
+                    return torch.cat(parts, 1)
+                k, v = (rows(x, b[:, -STAGE:]) for x, b in zip(cpu_read_global(bank, 0, p), bank[:2]))
             else:
                 k, v = bank
             depths = depth.tolist()
@@ -1270,40 +1855,49 @@ class Runner(unittest.TestCase):
                 path = sorted((i for i in range(len(q)) if bits >> i & 1), key=depths.__getitem__)
                 for kv in range(2):
                     heads = slice(16*kv, 16*(kv+1))
-                    output[row, heads] = tiled_cpu(q[row, heads], k[kv], v[kv], p, path, packed)
+                    output[row, heads] = tiled_cpu(q[row, heads], k[kv], v[kv], p, path, packed,
+                                                   spec.bf16_window)
 
         with patch.object(cuda, "attention_swa_ring_tree_m_b1", model), \
                 patch.object(cuda, "attention_global_q4_tree_m_b1", model):
-            reports = runner.attention_checks(spec)
-        self.assertEqual(len(reports), 10)
-        self.assertTrue(all(rec["passed"] for rec in reports), reports)
-        STATS["cpu_bf16_attention_vs_sdpa"] = reports
+            for window in (0, 8192):
+                spec = self.attention_controller(window)
+                reports = runner.attention_checks(spec)
+                self.assertEqual(len(reports), 14)
+                self.assertTrue(all(rec["passed"] for rec in reports), reports)
+                STATS.setdefault("cpu_bf16_attention_vs_sdpa", []).extend(
+                    dict(row, bf16_window=window) for row in reports)
 
     def test_attention_parity_harness(self):
         """Exercise the reference and physical banks using a separate masked CPU product."""
-        spec = self.attention_controller()
 
         def masked(q, og, bank, pos, mask, depth, codes, scales, sums, scratch, output):
             m, p = len(q), pos.item()
-            packed = len(bank) == 4
+            packed = len(bank) == 6
             first = 0 if packed else max(0, p - WINDOW)
             prefix = torch.arange(first, p)
-            slots = torch.cat((prefix if packed else prefix % WINDOW,
-                               torch.arange(m) + bank[0].size(1) - STAGE))
-            raw = [t.index_select(1, slots) for t in bank]
-            k, v = (unpack_q4(*raw[:2]), unpack_q4(*raw[2:])) if packed else raw
+            past = cpu_read_global(bank, 0, p) if packed else [t.index_select(1, prefix % WINDOW) for t in bank]
+            stage = [t[:, -STAGE:][:, :m] for t in bank[:2]]
             visible = prefix[None] > p + depth[:, None] - WINDOW if not packed else (
                 torch.ones(m, p, dtype=torch.bool))
-            visible = torch.cat((visible, (mask.int()[:, None] & (1 << torch.arange(m))) != 0), 1)
+            nodes = (mask.int()[:, None] & (1 << torch.arange(m))) != 0
+            if packed and spec.bf16_window:
+                committed = nodes & ~torch.eye(m, dtype=torch.bool) & (p + depth >= spec.bf16_window)
+                nodes = torch.cat((nodes & ~committed, committed), 1)
+                stage = [torch.cat((x, fractional_q4_qdq(x, 32)), 1) for x in stage]
+            visible = torch.cat((visible, nodes), 1)
+            k, v = (torch.cat((before, current), 1) for before, current in zip(past, stage))
             dot = q.float().view(m, 2, 16, 128) @ k.float().transpose(1, 2)
             prob = (dot / 128**.5).masked_fill(~visible[:, None, None, :], -torch.inf).softmax(-1)
             output.copy_((prob @ v.float()).view_as(q))
 
         with patch.object(cuda, "attention_swa_ring_tree_m_b1", masked), \
                 patch.object(cuda, "attention_global_q4_tree_m_b1", masked):
-            reports = runner.attention_checks(spec)
-        self.assertEqual(len(reports), 10)
-        self.assertTrue(all(rec["passed"] for rec in reports), reports)
+            for window in (0, 8192):
+                spec = self.attention_controller(window)
+                reports = runner.attention_checks(spec)
+                self.assertEqual(len(reports), 14)
+                self.assertTrue(all(rec["passed"] for rec in reports), reports)
         self.assertFalse(torch.cuda.is_initialized())
 
     def test_snapshot_and_eagle_decoder(self):
@@ -1353,20 +1947,19 @@ class Runner(unittest.TestCase):
             return torch.randn(dims, generator=g).bfloat16()
 
         def write(bank, p, k, v):
-            if len(bank) == 4:
-                for t, value in zip(bank, (*pack_q4(k), *pack_q4(v))):
-                    t[:, p:p+n].copy_(value)
+            if len(bank) == 6:
+                cpu_write_global(bank, p, k, v)
             else:
                 for t, value in zip(bank, (k, v)):
                     t[:, torch.arange(p,p+n) & 2047] = value
 
         def read(bank, start, end):
-            if len(bank) == 4:
-                return tuple(unpack_q4(bank[i][:, start:end], bank[i+1][:, start:end])
-                             for i in (0, 2))
+            if len(bank) == 6:
+                return cpu_read_global(bank, start, end)
             return tuple(t[:, torch.arange(start, end) & 2047] for t in bank)
 
-        for packed in (False, True):
+        for window in (None, 8192, 2048, 0):
+            packed = window is not None
             layer = MuseGlimmerLayerW4A8(int(packed), packed)
             layer.input_layernorm = layer.post_attention_layernorm = torch.ones(DIM)
             layer.pre_feedforward_layernorm = layer.post_feedforward_layernorm = torch.ones(DIM)
@@ -1377,8 +1970,11 @@ class Runner(unittest.TestCase):
             layer.down_proj = SimpleNamespace(forward=lambda h: h[..., :DIM])
             k, v = random_tensor(2, p+n, 128), random_tensor(2, p+n, 128)
             if packed:
-                bank = (*pack_q4(k), *pack_q4(v))
-                k, v = fractional_q4_qdq(k, 32), fractional_q4_qdq(v, 32)
+                bank = cpu_global(p+n, window)
+                cpu_write_global(bank, 0, k[:, :p], v[:, :p])
+                if window < p:
+                    for t in (k, v):
+                        t[:, window:p] = fractional_q4_qdq(t[:, window:p], 32)
             else:
                 bank = tuple(F.pad(t[:, :p], (0,0,0,WINDOW+STAGE-p)) for t in (k,v))
             layer.k_cache, layer.v_cache = k[None], v[None]
@@ -1388,8 +1984,10 @@ class Runner(unittest.TestCase):
                                   _make_rope=lambda _: (theta.cos(), theta.sin()))
             delta = torch.arange(p,p+n)[:, None] - torch.arange(p+n)[None]
             mask = (delta>=0)[None, None]
-            expected = layer.forward(x, p, theta.cos(), theta.sin(), mask,
-                                     mask & (delta<WINDOW)[None, None])
+            if packed:
+                expected = runner.eager_global(layer, x, p, mask, window, proposal=False)
+            else:
+                expected = layer.forward(x, p, theta.cos(), theta.sin(), mask, mask & (delta<WINDOW)[None, None])
             with patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
                     patch.object(prefill, "gather", side_effect=read):
                 taps = {0: torch.empty(DIM, dtype=torch.bfloat16)}
@@ -1451,5 +2049,19 @@ if __name__ == "__main__":
     if result.testsRun == unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]).countTestCases():
         runner.save(HERE / "cpu_validation.json", STATS)
     print(json.dumps(STATS, indent=2))
+    if STATS["passed"] and {"cpu_bf16_vs_serial", "cpu_imma_vs_serial", "hybrid_commit"} <= STATS.keys():
+        attention = STATS["cpu_bf16_vs_serial"]
+        imma = STATS["cpu_imma_vs_serial"]
+        mismatches = attention["bit_mismatches"] + imma["bit_mismatches"]
+        elements = sum(attention["elements"].values()) + sum(imma["elements"].values())
+        print(f"CPU serial M=1 parity: {sum(attention['elements'].values()):,} attention BF16 values, "
+              f"{sum(imma['elements'].values()):,} IMMA values, {mismatches} bit mismatches "
+              f"({100. * (elements-mismatches)/elements:.3f}% bitwise parity)")
+    if STATS["passed"] and "cpu_q4_stage" in STATS:
+        print(f"CPU Q4 staging M=1..32: {STATS['cpu_q4_stage']['elements']:,} K/V values, "
+              "0 bit mismatches vs Meta and committed BF16, 0 packed byte mismatches vs serial M=1")
+    if "defaults" in STATS:
+        print(f"Defaults: bf16_window = {STATS['defaults']['bf16_window']}, "
+              f"get_imma_small_n_warps() = {STATS['defaults']['imma_small_n_warps']}")
     print("CUDA initialized:", torch.cuda.is_initialized())
     raise SystemExit(0 if STATS["passed"] else 1)

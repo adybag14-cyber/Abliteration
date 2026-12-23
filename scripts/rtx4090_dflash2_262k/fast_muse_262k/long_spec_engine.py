@@ -1,4 +1,4 @@
-"""Single-request Muse-Glimmer verifier with packed global and ring SWA KV.
+"""Single-request Muse-Glimmer verifier with hybrid Global and ring SWA KV.
 
 Keep the model and all buffers alive on a single CUDA stream. Except for the
 owned prefill_with_taps tail, returned buffers are reused by the next call.
@@ -42,7 +42,7 @@ class MuseGlimmer262KSpecEngine:
 
     def __init__(self, engine: MuseGlimmerW4A8Engine, max_seq_len: int = 262144,
                  supported_m: tuple[int, ...] = DEFAULT_M, taps: tuple[int, ...] = TAPS,
-                 save_logits: bool = True):
+                 save_logits: bool = True, bf16_window: int = 0):
         if (not isinstance(taps, tuple) or not taps
                 or any(type(i) is not int or not 0 <= i < LAYERS for i in taps)
                 or len(set(taps)) != len(taps)):
@@ -57,7 +57,9 @@ class MuseGlimmer262KSpecEngine:
         if not self.supported_m or not set(self.supported_m).issubset(SUPPORTED_M):
             raise ValueError(f"Expected a nonempty subset of {SUPPORTED_M}")
         size = native_rows(max(self.supported_m))
-        ring, packed = cache_layout(n)
+        ring, packed = cache_layout(n, bf16_window)
+        self.bf16_window = packed[0][0][2] - STAGE
+        self.q4_cap = n - self.bf16_window
         if self.device.type != "cuda":
             raise ValueError("Load the reference model on CUDA first")
         if len(engine.layers) != LAYERS or any(
@@ -69,6 +71,7 @@ class MuseGlimmer262KSpecEngine:
         self._pending_masks = None
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._native_graphs = {}
+        self._imma_warps = cuda.get_imma_small_n_warps()
         self._capture_stream = None
 
         def alloc(*shape, dtype=torch.bfloat16):
@@ -78,7 +81,7 @@ class MuseGlimmer262KSpecEngine:
         self.ring = tuple(alloc(*shape, dtype=dtype) for shape, dtype in ring)
         self.packed = tuple(alloc(*shape, dtype=dtype) for shape, dtype in packed)
         self.k_cache, self.v_cache = self.ring
-        self.k_q4, self.k_meta, self.v_q4, self.v_meta = self.packed
+        self.k_bf16, self.v_bf16, self.k_q4, self.k_meta, self.v_q4, self.v_meta = self.packed
         swa = iter(zip(*(t.unbind() for t in self.ring)))
         glob = iter(zip(*(t.unbind() for t in self.packed)))
         self._kv = tuple(next(glob if layer.is_global else swa) for layer in self.layers)
@@ -107,7 +110,7 @@ class MuseGlimmer262KSpecEngine:
         self.scratch_bytes = _tensor_bytes((
             self._arena, self._ids, self._hidden, self._x, self._work, self._q, self._og,
             *self._act, self._tokens, self._mask, self._self_bits, self._depth, self.pos_buf))
-        expected = storage(n, size, num_taps=len(self.taps))
+        expected = storage(n, size, num_taps=len(self.taps), bf16_window=bf16_window)
         if self.scratch_bytes != expected["scratch_bytes"] or self.kv_bytes != expected["kv_bytes"]:
             raise RuntimeError("Inconsistent KV or scratch accounting")
 
@@ -195,6 +198,16 @@ class MuseGlimmer262KSpecEngine:
         cuda.softcap_argmax_m_b1(self._raw[:m], self._logits[:m] if self.save_logits else None,
                                  self._ids[:m])
 
+    def _refresh_imma_graphs(self):
+        # Captured launches bake in the C++ dispatch. Leave DP4A graphs alone.
+        selected = cuda.get_imma_small_n_warps()
+        if selected != self._imma_warps:
+            for cache in (self.graphs, self._native_graphs):
+                for rows in tuple(cache):
+                    if native_rows(rows) >= 8:
+                        del cache[rows]
+            self._imma_warps = selected
+
     @torch.inference_mode()
     def capture_graphs(self, sizes: Iterable[int] | None = None, *,
                        positions: Iterable[int] = ()) -> None:
@@ -203,6 +216,7 @@ class MuseGlimmer262KSpecEngine:
             raise ValueError("Unsupported candidate count")
         if any(not 0 <= index(p) <= self.max_seq_len for p in positions):
             raise ValueError("Position outside KV capacity")
+        self._refresh_imma_graphs()
         jobs = sorted({native_rows(m) for m in sizes} - self._native_graphs.keys())
         if jobs:
             with torch.cuda.device(self.device):
@@ -216,7 +230,9 @@ class MuseGlimmer262KSpecEngine:
                     if self._position is not None:
                         state.extend((self._ids, self._hidden, self.logits_buf))
                     if self._pending:
-                        state.extend(t[:, :, -STAGE:] for t in (*self.ring, *self.packed))
+                        # Warmup also overwrites the pending packed bytes in pure Q4 mode.
+                        staged = self.packed if self.bf16_window == 0 else self.packed[:2]
+                        state.extend(t[:, :, -STAGE:] for t in (*self.ring, *staged))
                     saved = [t.clone() for t in state]
                     try:
                         self._tokens.zero_()
@@ -239,6 +255,8 @@ class MuseGlimmer262KSpecEngine:
         self.graphs.update((m, self._native_graphs[native_rows(m)]) for m in sizes)
 
     def _graph(self, m, pos=None):
+        if m > 6:
+            self._refresh_imma_graphs()
         if m not in self.graphs:
             self.capture_graphs((m,))
         return self.graphs[m]
@@ -366,10 +384,13 @@ class MuseGlimmer262KSpecEngine:
         rng = torch.Generator(device=self.device).manual_seed(seed)
         for ring in self.ring:
             ring[:, :, :min(n, WINDOW)].normal_(generator=rng)
+        for prefix in (self.k_bf16, self.v_bf16):
+            prefix[:, :, :min(n, self.bf16_window)].normal_(generator=rng)
+        archived = max(0, n - self.bf16_window)
         for q, meta in ((self.k_q4, self.k_meta), (self.v_q4, self.v_meta)):
-            q[:, :, :n].random_(0, 256, generator=rng)
-            meta[:, :, :n, :4].fill_(0.125)
-            meta[:, :, :n, 4:].fill_(-7.5)
+            q[:, :, :archived].random_(0, 256, generator=rng)
+            meta[:, :, :archived, :4].fill_(0.125)
+            meta[:, :, :archived, 4:].fill_(-7.5)
         self.pos_buf.fill_(n)
         self._position = n
 
@@ -492,7 +513,8 @@ class MuseGlimmer262KSpecEngine:
                 raise ValueError("Expected an integer count within the pending tree")
             if self._position + host_count > self.max_seq_len:
                 raise ValueError("Commit would exceed confirmed KV capacity")
-        cuda.kv_commit_262k_gpu_b1(self.ring, self.packed, self.pos_buf, slots, count_i32_gpu, True)
+        cuda.kv_commit_262k_gpu_b1(self.ring, self.packed, self.pos_buf, slots, count_i32_gpu, True,
+                                  capacity=self.max_seq_len)
         if host_count is None:
             self._position_dirty = True
         else:
