@@ -1,0 +1,458 @@
+{
+  "m1": {
+    "code": 42.18,
+    "math_stem": 40.54,
+    "technical_qa": 40.84,
+    "editing": 41.22
+  },
+  "policies": {
+    "linear_m16": {
+      "avg4_tok_s": 129.5,
+      "avg4_emit": 4.062,
+      "avg4_cyc_ms": 31.31,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 105.64,
+          "mean_emitted": 3.269,
+          "ms_per_cycle": 30.95,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 124.31,
+          "mean_emitted": 3.864,
+          "ms_per_cycle": 31.08,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 81.75,
+          "mean_emitted": 2.576,
+          "ms_per_cycle": 31.51,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 206.29,
+          "mean_emitted": 6.538,
+          "ms_per_cycle": 31.69,
+          "exact": true
+        }
+      }
+    },
+    "tree_m16": {
+      "avg4_tok_s": 157.68,
+      "avg4_emit": 4.972,
+      "avg4_cyc_ms": 31.44,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 129.72,
+          "mean_emitted": 4.113,
+          "ms_per_cycle": 31.71,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 172.97,
+          "mean_emitted": 5.204,
+          "ms_per_cycle": 30.09,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 97.85,
+          "mean_emitted": 3.072,
+          "ms_per_cycle": 31.4,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 230.16,
+          "mean_emitted": 7.5,
+          "ms_per_cycle": 32.59,
+          "exact": true
+        }
+      }
+    },
+    "tree_m16_h65k": {
+      "avg4_tok_s": 143.17,
+      "avg4_emit": 4.343,
+      "avg4_cyc_ms": 30.4,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 120.96,
+          "mean_emitted": 3.75,
+          "ms_per_cycle": 31.0,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 149.23,
+          "mean_emitted": 4.474,
+          "ms_per_cycle": 29.98,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 90.81,
+          "mean_emitted": 2.772,
+          "ms_per_cycle": 30.52,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 211.69,
+          "mean_emitted": 6.375,
+          "ms_per_cycle": 30.11,
+          "exact": true
+        }
+      }
+    },
+    "tree_m16_h32k": {
+      "avg4_tok_s": 123.45,
+      "avg4_emit": 3.788,
+      "avg4_cyc_ms": 30.53,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 99.51,
+          "mean_emitted": 3.0,
+          "ms_per_cycle": 30.15,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 129.68,
+          "mean_emitted": 3.923,
+          "ms_per_cycle": 30.25,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 89.11,
+          "mean_emitted": 2.684,
+          "ms_per_cycle": 30.12,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 175.48,
+          "mean_emitted": 5.543,
+          "ms_per_cycle": 31.59,
+          "exact": true
+        }
+      }
+    },
+    "tree_m24": {
+      "avg4_tok_s": 162.58,
+      "avg4_emit": 5.226,
+      "avg4_cyc_ms": 31.93,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 134.49,
+          "mean_emitted": 4.322,
+          "ms_per_cycle": 32.14,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 174.99,
+          "mean_emitted": 5.426,
+          "ms_per_cycle": 31.0,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 102.27,
+          "mean_emitted": 3.188,
+          "ms_per_cycle": 31.17,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 238.55,
+          "mean_emitted": 7.969,
+          "ms_per_cycle": 33.41,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32": {
+      "avg4_tok_s": 179.46,
+      "avg4_emit": 5.53,
+      "avg4_cyc_ms": 30.94,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 148.44,
+          "mean_emitted": 4.554,
+          "ms_per_cycle": 30.68,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 180.69,
+          "mean_emitted": 5.667,
+          "ms_per_cycle": 31.36,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 108.18,
+          "mean_emitted": 3.4,
+          "ms_per_cycle": 31.43,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 280.53,
+          "mean_emitted": 8.5,
+          "ms_per_cycle": 30.3,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_t1.6": {
+      "avg4_tok_s": 173.18,
+      "avg4_emit": 5.503,
+      "avg4_cyc_ms": 31.59,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 146.87,
+          "mean_emitted": 4.636,
+          "ms_per_cycle": 31.57,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 186.19,
+          "mean_emitted": 5.795,
+          "ms_per_cycle": 31.13,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 108.63,
+          "mean_emitted": 3.355,
+          "ms_per_cycle": 30.89,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 251.04,
+          "mean_emitted": 8.226,
+          "ms_per_cycle": 32.77,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_t2.4": {
+      "avg4_tok_s": 179.22,
+      "avg4_emit": 5.458,
+      "avg4_cyc_ms": 30.64,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 142.87,
+          "mean_emitted": 4.397,
+          "ms_per_cycle": 30.77,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 187.73,
+          "mean_emitted": 5.667,
+          "ms_per_cycle": 30.19,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 103.74,
+          "mean_emitted": 3.269,
+          "ms_per_cycle": 31.51,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 282.56,
+          "mean_emitted": 8.5,
+          "ms_per_cycle": 30.08,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_b12": {
+      "avg4_tok_s": 174.48,
+      "avg4_emit": 5.508,
+      "avg4_cyc_ms": 31.46,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 143.46,
+          "mean_emitted": 4.554,
+          "ms_per_cycle": 31.74,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 183.21,
+          "mean_emitted": 5.667,
+          "ms_per_cycle": 30.93,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 106.77,
+          "mean_emitted": 3.312,
+          "ms_per_cycle": 31.02,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 264.47,
+          "mean_emitted": 8.5,
+          "ms_per_cycle": 32.14,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_g6": {
+      "avg4_tok_s": 173.76,
+      "avg4_emit": 5.53,
+      "avg4_cyc_ms": 31.67,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 141.84,
+          "mean_emitted": 4.554,
+          "ms_per_cycle": 32.1,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 184.22,
+          "mean_emitted": 5.667,
+          "ms_per_cycle": 30.76,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 109.49,
+          "mean_emitted": 3.4,
+          "ms_per_cycle": 31.05,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 259.47,
+          "mean_emitted": 8.5,
+          "ms_per_cycle": 32.76,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_h65k": {
+      "avg4_tok_s": 158.54,
+      "avg4_emit": 4.887,
+      "avg4_cyc_ms": 30.77,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 129.29,
+          "mean_emitted": 4.048,
+          "ms_per_cycle": 31.31,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 167.49,
+          "mean_emitted": 5.0,
+          "ms_per_cycle": 29.85,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 98.12,
+          "mean_emitted": 3.0,
+          "ms_per_cycle": 30.58,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 239.26,
+          "mean_emitted": 7.5,
+          "ms_per_cycle": 31.35,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_h32k": {
+      "avg4_tok_s": 137.31,
+      "avg4_emit": 4.121,
+      "avg4_cyc_ms": 30.15,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 105.21,
+          "mean_emitted": 3.188,
+          "ms_per_cycle": 30.3,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 149.84,
+          "mean_emitted": 4.636,
+          "ms_per_cycle": 30.94,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 94.36,
+          "mean_emitted": 2.865,
+          "ms_per_cycle": 30.36,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 199.83,
+          "mean_emitted": 5.795,
+          "ms_per_cycle": 29.0,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_g6_h65k": {
+      "avg4_tok_s": 161.39,
+      "avg4_emit": 4.887,
+      "avg4_cyc_ms": 30.29,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 136.19,
+          "mean_emitted": 4.048,
+          "ms_per_cycle": 29.72,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 163.56,
+          "mean_emitted": 5.0,
+          "ms_per_cycle": 30.57,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 97.94,
+          "mean_emitted": 3.0,
+          "ms_per_cycle": 30.63,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 247.9,
+          "mean_emitted": 7.5,
+          "ms_per_cycle": 30.25,
+          "exact": true
+        }
+      }
+    },
+    "tree_m32_g6_h32k": {
+      "avg4_tok_s": 139.18,
+      "avg4_emit": 4.252,
+      "avg4_cyc_ms": 30.44,
+      "all_exact": true,
+      "per_workload": {
+        "code": {
+          "tok_per_s": 107.17,
+          "mean_emitted": 3.228,
+          "ms_per_cycle": 30.12,
+          "exact": true
+        },
+        "math_stem": {
+          "tok_per_s": 163.73,
+          "mean_emitted": 4.811,
+          "ms_per_cycle": 29.39,
+          "exact": true
+        },
+        "technical_qa": {
+          "tok_per_s": 95.31,
+          "mean_emitted": 2.898,
+          "ms_per_cycle": 30.4,
+          "exact": true
+        },
+        "editing": {
+          "tok_per_s": 190.54,
+          "mean_emitted": 6.071,
+          "ms_per_cycle": 31.86,
+          "exact": true
+        }
+      }
+    }
+  }
+}

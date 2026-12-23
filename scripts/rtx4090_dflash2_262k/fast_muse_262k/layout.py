@@ -8,16 +8,16 @@ DIM, FFN, VOCAB, WINDOW = 6656, 19968, 202048, 2048
 TAPS = (17, 34, 51)
 DFLASH2_TAPS = (0, 12, 24, 36, 48)
 LAYERS = 52
-STAGE = 16
+STAGE = 32
 MAX_POSITION = 1048576
-NATIVE_M = (1, 2, 4, 6, 8, 12, 16)
+NATIVE_M = (1, 2, 4, 6, 8, 12, 16, 24, 32)
 SUPPORTED_M = tuple(range(1, STAGE + 1))
 GIB = 1 << 30
 
 
 def native_rows(m):
     if m not in SUPPORTED_M:
-        raise ValueError("Expected M in 1..16")
+        raise ValueError(f"Expected M in 1..{STAGE}")
     return next(n for n in NATIVE_M if m <= n)
 
 
@@ -30,7 +30,7 @@ def cache_layout(n):
     return (ring, ring), (codes, meta, codes, meta)
 
 
-def storage(n, rows=16, num_taps=len(TAPS)):
+def storage(n, rows=STAGE, num_taps=len(TAPS)):
     """Live tensor payload. Excludes allocator rounding, graphs, driver and transient memory."""
     from math import prod
 
@@ -47,7 +47,8 @@ def storage(n, rows=16, num_taps=len(TAPS)):
     model = matrix_elements // 256 * 132 + 4 * (64 + (1 + 4 * LAYERS) * DIM)
     r = native_rows(rows)
     arena = r * max(VOCAB * 6, 32 * 128 * 132 * 4)
-    scratch = (arena + 4 + r * (8 + 2 + 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 8192)
+    # Per row: token, mask, padding mask, depth, ID, BF16 work and quantization.
+    scratch = (arena + 4 + r * (8 + 3 * 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 8192)
                                 + FFN + 2 + 4 * (FFN // 256)))
     return dict(model_bytes=model, swa_bytes=ring, global_bytes=packed, kv_bytes=ring + packed,
                 scratch_bytes=scratch, persistent_bytes=model + ring + packed + scratch)
@@ -75,14 +76,14 @@ def unpack_q4(codes, meta, dtype=torch.bfloat16):
 
 # Same pending-token contract and path validation as fast_muse_spec_decode.
 def tree_layout(parents: Iterable[int]) -> tuple[list[int], list[int]]:
-    """Return uint16 ancestor masks and logical depths. The root's parent is -1.
+    """Return unsigned Python ancestor masks and depths. The root's parent is -1.
 
     Node order is arbitrary. A legal tree has one root and no cycles.
     """
     parents = tuple(map(index, parents))
     m = len(parents)
-    if not 1 <= m <= 16 or parents.count(-1) != 1:
-        raise ValueError("Expected one root and 1..16 nodes")
+    if not 1 <= m <= STAGE or parents.count(-1) != 1:
+        raise ValueError(f"Expected one root and 1..{STAGE} nodes")
     masks = []
     for i in range(m):
         bits = 0
@@ -96,18 +97,30 @@ def tree_layout(parents: Iterable[int]) -> tuple[list[int], list[int]]:
 
 
 def linear_layout(m: int) -> tuple[list[int], list[int]]:
-    return tree_layout(range(-1, index(m) - 1))
+    m = index(m)
+    if not 1 <= m <= STAGE:
+        raise ValueError(f"Expected M in 1..{STAGE}")
+    return [(1 << (i + 1)) - 1 for i in range(m)], list(range(m))
+
+
+def mask_tensor(masks, device=None):
+    """Encode unsigned layout bits in signed int32 storage, including bit 31."""
+    return torch.tensor([b if b < 1 << 31 else b - (1 << 32) for b in masks],
+                        dtype=torch.int32, device=device)
 
 
 def _validate_layout(masks, depths):
     m = len(masks)
+    if not 1 <= m <= STAGE or len(depths) != m:
+        raise ValueError("Invalid layout length")
+    masks = [b + (1 << 32) if -(1 << 31) <= b < 0 else b for b in map(index, masks)]
     parents = []
     for i, bits in enumerate(masks):
         if not 0 < bits < (1 << m) or not bits & (1 << i):
             raise ValueError("Invalid self or ancestor bits")
         others = bits ^ (1 << i)
         parents.append(masks.index(others) if others else -1)
-    if tree_layout(parents) != (masks, depths):
+    if tree_layout(parents) != (masks, list(depths)):
         raise ValueError("Invalid ancestor masks or logical depths")
     return tuple(masks)
 

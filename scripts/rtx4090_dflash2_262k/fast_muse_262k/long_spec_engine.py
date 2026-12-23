@@ -2,7 +2,7 @@
 
 Keep the model and all buffers alive on a single CUDA stream. Except for the
 owned prefill_with_taps tail, returned buffers are reused by the next call.
-The confirmed capacity excludes 16 private proposal slots. A full cache can
+The confirmed capacity excludes 32 private proposal slots. A full cache can
 still be verified (e.g. for profiling), but cannot accept another token.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from . import muse_262k_cuda as cuda
 from .layout import (
     DIM, FFN, LAYERS, MAX_POSITION, STAGE, SUPPORTED_M, TAPS, VOCAB, WINDOW,
-    _validate_layout, cache_layout, linear_layout, native_rows, storage, tree_layout,
+    _validate_layout, cache_layout, linear_layout, mask_tensor, native_rows, storage, tree_layout,
 )
 from .prefill import SDPA_LIMIT, gather, run_chunk
 
@@ -36,7 +36,7 @@ def _tensor_bytes(tensors):
 class MuseGlimmer262KSpecEngine:
     """One position-independent graph per native row count, shared by all lengths.
 
-    All 1..16 logical tree sizes are supported, with inactive rows padded to
+    All 1..32 logical tree sizes are supported, with inactive rows padded to
     the next native projection variant. Only requested inputs may be committed.
     """
 
@@ -64,6 +64,7 @@ class MuseGlimmer262KSpecEngine:
                 l.is_global != ((i + 1) % 4 == 0) for i, l in enumerate(engine.layers)):
             raise ValueError("Expected the Muse-Glimmer 52-layer attention schedule")
         self._position: int | None = None
+        self._position_dirty = False
         self._pending = 0
         self._pending_masks = None
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -84,7 +85,9 @@ class MuseGlimmer262KSpecEngine:
         self.kv_bytes = _tensor_bytes((*self.ring, *self.packed))
         self.pos_buf = alloc(1, dtype=torch.int32).zero_()
         self._tokens = alloc(size, dtype=torch.int64).zero_()
-        self._mask = alloc(size, dtype=torch.uint16)
+        self._mask = alloc(size, dtype=torch.int32)
+        self._self_bits = alloc(size, dtype=torch.int32)
+        self._self_bits.copy_(mask_tensor(1 << i for i in range(size)))
         self._depth = alloc(size, dtype=torch.int32)
         # Logits are dead during split-KV. The same arena is reused for every
         # layer, every graph, and all context lengths. RoPE is only [M,64].
@@ -103,18 +106,22 @@ class MuseGlimmer262KSpecEngine:
                      alloc(size * (FFN // 256), dtype=torch.int32))
         self.scratch_bytes = _tensor_bytes((
             self._arena, self._ids, self._hidden, self._x, self._work, self._q, self._og,
-            *self._act, self._tokens, self._mask, self._depth, self.pos_buf))
+            *self._act, self._tokens, self._mask, self._self_bits, self._depth, self.pos_buf))
         expected = storage(n, size, num_taps=len(self.taps))
         if self.scratch_bytes != expected["scratch_bytes"] or self.kv_bytes != expected["kv_bytes"]:
             raise RuntimeError("Inconsistent KV or scratch accounting")
 
     @property
     def position(self):
+        """Read back once only when a device-only commit left the host count unknown."""
+        if self._position_dirty:
+            self._position = int(self.pos_buf.item())
+            self._position_dirty = False
         return self._position
 
     @property
     def pos(self):
-        return self._position
+        return self.position
 
     @property
     def logits(self):
@@ -216,7 +223,7 @@ class MuseGlimmer262KSpecEngine:
                         self.pos_buf.zero_()
                         for m in jobs:
                             bits, depths = linear_layout(m)
-                            self._mask[:m].copy_(torch.tensor(bits, dtype=torch.uint16))
+                            self._mask[:m].copy_(mask_tensor(bits))
                             self._depth[:m].copy_(torch.tensor(depths, dtype=torch.int32))
                             self._launch(m)
                             self._launch(m)
@@ -238,6 +245,7 @@ class MuseGlimmer262KSpecEngine:
 
     def _clear(self):
         self._position = None
+        self._position_dirty = False
         self._pending = 0
         self._pending_masks = None
         self.logits_buf = self._logits[:0]
@@ -369,9 +377,10 @@ class MuseGlimmer262KSpecEngine:
     def verify_step(self, cand_tok_ids, tree_mask, pos_offsets):
         """Replay once, returning successor IDs [M] and post-FFN taps [M,len(taps),D].
 
-        GPU callers supply valid in-vocabulary IDs, uint16 ancestor masks and
-        int32 depths, and commit a valid path. CPU layouts are also checked
-        for cycles and ancestry. No readback is needed on the graph path.
+        GPU callers supply valid in-vocabulary IDs, int32 ancestor masks
+        (uint16 also accepted through M=16), int32 depths and a valid path.
+        CPU layouts are checked for cycles and ancestry. The graph path
+        requires no readback.
         """
         return self._verify(cand_tok_ids, tree_mask, pos_offsets, False)
 
@@ -381,7 +390,9 @@ class MuseGlimmer262KSpecEngine:
         return self._verify(cand_tok_ids, tree_mask, pos_offsets, True)
 
     def _verify(self, cand_tok_ids, tree_mask, pos_offsets, sdpa):
-        pos, m = self._position, cand_tok_ids.numel()
+        # Graphs always use pos_buf. Only the eager diagnostic requires
+        # a host position to slice the confirmed prefix.
+        pos, m = self.position if sdpa else self._position, cand_tok_ids.numel()
         if pos is None:
             raise RuntimeError("Call prefill() first")
         if m not in self.supported_m or pos + m > MAX_POSITION:
@@ -390,7 +401,9 @@ class MuseGlimmer262KSpecEngine:
             raise ValueError("SDPA diagnostic exceeds bounded scratch limit")
         inputs = ((cand_tok_ids, self._tokens), (tree_mask, self._mask), (pos_offsets, self._depth))
         for src, dst in inputs:
-            if src.shape != (m,) or src.dtype != dst.dtype or src.device.type not in ("cpu", "cuda"):
+            legacy = dst is self._mask and m <= 16 and src.dtype == torch.uint16
+            if (src.shape != (m,) or (src.dtype != dst.dtype and not legacy)
+                    or src.device.type not in ("cpu", "cuda")):
                 raise ValueError(f"Expected [{m}] {dst.dtype} tensor")
             if src.is_cuda and src.device != self.device:
                 raise ValueError("All CUDA inputs must be on the verifier's device")
@@ -403,14 +416,20 @@ class MuseGlimmer262KSpecEngine:
         graph = None if sdpa else self._graph(m, pos)
         self._pending, self._pending_masks = 0, None
         for src, dst in inputs:
-            dst[:m].copy_(src, non_blocking=True)
+            if src.dtype == torch.uint16:
+                # CUDA copy kernels need only support ordinary signed types.
+                # Bit 15 may be set in a valid 16-node path.
+                dst[:m].copy_(src.view(torch.int16), non_blocking=True)
+                if m == 16:
+                    dst[:m].bitwise_and_(0xffff)
+            else:
+                dst[:m].copy_(src, non_blocking=True)
         if m < rows:
             # Padding consists of isolated self-only rows. Their logits and
             # staging slots cannot be selected by any real row or commit.
             self._tokens[m:rows].zero_()
             self._depth[m:rows].zero_()
-            self._mask[m:rows].copy_(torch.tensor([1 << i for i in range(m, rows)],
-                                                   dtype=torch.uint16), non_blocking=True)
+            self._mask[m:rows].copy_(self._self_bits[m:rows])
         if sdpa:
             self._launch(rows, self._depth[:rows].tolist())
         else:
@@ -430,7 +449,7 @@ class MuseGlimmer262KSpecEngine:
             if self._pending_masks is not None and self._pending_masks[i] != mask:
                 raise ValueError("Accepted slots must be a root-to-node path")
 
-        if self._position + len(slots) > self.max_seq_len:
+        if slots and self.position + len(slots) > self.max_seq_len:
             raise ValueError("Commit would exceed confirmed KV capacity")
 
     @torch.inference_mode()
@@ -440,7 +459,7 @@ class MuseGlimmer262KSpecEngine:
         n = len(slots)
         if check:
             self._check_commit(slots)
-        elif not self._pending or n > self._pending or self._position + n > self.max_seq_len:
+        elif not self._pending or n > self._pending or (n and self.position + n > self.max_seq_len):
             raise ValueError("Commit exceeds the pending tree or KV capacity")
         if n:
             cuda.kv_commit_262k_b1(self.ring, self.packed, self.pos_buf, slots)
@@ -450,10 +469,40 @@ class MuseGlimmer262KSpecEngine:
 
     commit_262k = commit_tree
 
+    @torch.inference_mode()
+    def commit_tree_gpu(self, slots_i32_gpu, count_i32_gpu, host_count: int | None = None):
+        """Commit a trusted device path on the current stream, without readback.
+
+        Supply a contiguous int32 vector of indices and one int32 count.
+        If provided, host_count must already equal that count. Otherwise the
+        device owns the position until pos/position, a nonempty host commit
+        or the SDPA diagnostic needs it. The caller guarantees a valid path,
+        sufficient remaining capacity and positions within the model limit.
+        """
+        if not self._pending:
+            raise RuntimeError("No uncommitted verification")
+        if (slots_i32_gpu.ndim != 1 or count_i32_gpu.numel() != 1 or
+                any(t.device != self.device or t.dtype != torch.int32 or not t.is_contiguous()
+                    for t in (slots_i32_gpu, count_i32_gpu))):
+            raise ValueError("Expected a contiguous int32 vector and count on the verifier device")
+        # A fixed-width matcher can always supply a 32-element vector.
+        slots = slots_i32_gpu[:self._pending]
+        if host_count is not None:
+            if type(host_count) is not int or not 0 <= host_count <= slots.numel():
+                raise ValueError("Expected an integer count within the pending tree")
+            if self._position + host_count > self.max_seq_len:
+                raise ValueError("Commit would exceed confirmed KV capacity")
+        cuda.kv_commit_262k_gpu_b1(self.ring, self.packed, self.pos_buf, slots, count_i32_gpu, True)
+        if host_count is None:
+            self._position_dirty = True
+        else:
+            self._position += host_count
+        self._pending, self._pending_masks = 0, None
+
     def commit_linear(self, n_accepted, *, check=True):
         n = index(n_accepted)
         if not 0 <= n <= STAGE:
-            raise ValueError("Expected 0..16 accepted inputs including the seed")
+            raise ValueError(f"Expected 0..{STAGE} accepted inputs including the seed")
         self.commit_tree(_LINEAR_SLOTS[n], check=check)
 
     @torch.inference_mode()

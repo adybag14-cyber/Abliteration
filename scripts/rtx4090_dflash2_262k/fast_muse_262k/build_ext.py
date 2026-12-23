@@ -18,11 +18,15 @@ MSVC = Path(r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSV
 KIT = Path(r"C:\Program Files (x86)\Windows Kits\10")
 SDK = "10.0.26100.0"
 MODULE = "muse_262k_cuda"
+DP4A_M = (1, 2, 4, 6)
+IMMA_M = (8, 12, 16, 24, 32)
+IMMA_PTX = "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"
 EXPORTS = (
     "embed_tok_norm_m_b1", "w4a8_dp4a_gemm_m_b1", "w4a8_dp4a_gemv_shortlist",
     "qkv_cache_262k_m_b1", "attention_swa_ring_tree_m_b1", "attention_global_q4_tree_m_b1",
     "prefill_write_q4_kv_b1", "gather_262k_b1", "residual_norm_quant_m_b1",
     "swiglu_quant_m_b1", "softcap_argmax_m_b1", "kv_commit_262k_b1",
+    "kv_commit_262k_gpu_b1",
 )
 
 
@@ -45,18 +49,21 @@ def check_spills(log: str) -> int:
 def check_sass(binary: Path, env: dict, *, detailed=False):
     sass = subprocess.check_output([CUDA / "bin/cuobjdump.exe", "--dump-sass", binary],
                                    env=env, text=True)
-    if "arch = sm_89" not in sass:
-        raise RuntimeError("Missing sm_89 device code")
+    ptx = subprocess.check_output([CUDA / "bin/cuobjdump.exe", "--dump-ptx", binary],
+                                  env=env, text=True)
+    if "arch = sm_89" not in sass or ".target sm_89" not in ptx:
+        raise RuntimeError("Missing sm_89 device code or embedded PTX")
+    entries = {entry.partition("(")[0].strip(): entry for entry in ptx.split(".entry ")[1:]}
     variants = []
     attention = {}
     softcap = []
     found = set()
     for body in sass.split("Function : ")[1:]:
         name = body.partition("\n")[0].strip()
-        match = re.search(r"attention_(global_q4|swa_ring)_tree_m_b1_kernel", name)
+        match = re.search(r"attention_(global_q4|swa_ring)_tree_m_b1_kernelILi(\d+)E", name)
         if match:
-            kind = match[1]
-            item = dict(name=name, streaming_loads=body.count("LDG.E.EF.128"),
+            kind, stage = match[1], int(match[2])
+            item = dict(name=name, max_stage=stage, streaming_loads=body.count("LDG.E.EF.128"),
                         bf16_mma=body.count("HMMA.16816.F32.BF16"),
                         tf32_mma=body.count("HMMA.1688.F32.TF32"),
                         key_matrices=body.count("LDSM.16.M88.4"),
@@ -67,20 +74,19 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
             # each load as two B fragments. Count both sides of softmax.
             qk, _, pv = body.partition("MUFU.EX2")
             per_load = 1 if kind == "global_q4" else 2
+            item.update(qk_mma=qk.count("HMMA."), pv_mma=pv.count("HMMA."))
             if kind == "global_q4":
-                item.update(qk_mma=qk.count("HMMA."), pv_mma=pv.count("HMMA."),
-                            probability_transposes=pv.count("MOVM.16.MT88"))
-                if (item["block_barriers"] != 1 or item["probability_transposes"] != 4
-                        or item["key_matrices"] != 16):
+                item.update(probability_transposes=pv.count("MOVM.16.MT88"))
+                if item["probability_transposes"] != 4:
                     raise RuntimeError(f"Unexpected global tile schedule: {item}")
-            if (kind in attention or item["streaming_loads"] < 2 or item["tf32_mma"]
-                    or not item["exp2"] or not item["block_barriers"]
-                    or item["key_matrices"] < 8 or item["key_matrices"] != item["value_matrices"]
+            if ((kind, stage) in attention or item["streaming_loads"] < 2 or item["tf32_mma"]
+                    or not item["exp2"] or item["block_barriers"] != 1
+                    or item["key_matrices"] != 16 or item["key_matrices"] != item["value_matrices"]
                     or qk.count("HMMA.") != per_load * item["key_matrices"]
                     or pv.count("HMMA.") != per_load * item["value_matrices"]
                     or body.count("HMMA.") != item["bf16_mma"]):
                 raise RuntimeError(f"Unexpected streaming, QK or PV instructions: {item}")
-            attention[kind] = item
+            attention[kind, stage] = item
         match = re.search(r"softcap_kernelILi(\d+)ELb([01])E", name)
         if match:
             save = match[2] == "1"
@@ -98,47 +104,62 @@ def check_sass(binary: Path, env: dict, *, detailed=False):
             raise RuntimeError(f"Could not identify projection shape in {name}")
         k = int(shape[2])
         m = int(shape[3]) if shape[1] == "m" else 1
-        # Every 16-byte packed word contributes 32 weights, i.e. exactly
-        # eight 4-way integer products per activation. The 12/16 kernels
-        # run the same dot body twice, retaining the loaded weight pair.
-        passes = 2 if m > 8 else 1
-        if loads < 1 or (m > 1 and loads != 2) or dots * passes != loads * 8 * m:
-            raise RuntimeError(f"Unexpected LDG.E.EF.128 / IDP.4A.U8.S8 counts {loads}/{dots} in {name}")
-        if m > 1 and (not all(op in body for op in ("LDGSTS.E.BYPASS.128", "LDGSTS.E.64", "LDS.128"))
-                      or body.count("FFMA") != 4):
-            raise RuntimeError(f"Missing staged codes, AG or paired FP32 corrections in {name}")
+        # CUDA 13.1 cuobjdump prints IMMA.16832.S8.S8 with implicit S32.
+        # Independently require explicit S32 inputs/outputs in this PTX entry.
+        ops = re.findall(r"\bIMMA\.16832\.(?:S32\.)?S8\.S8(?=\s)", body)
+        passes = (m + 15) // 16
+        mma = len(ops)
+        ffma = body.count("FFMA")
+        codes = body.count("LDGSTS.E.BYPASS.128")
+        shared = body.count("LDS.128")
+        sums = len(re.findall(r"\bLDGSTS\.E\s", body)) if m in IMMA_M else body.count("LDGSTS.E.64")
+        if loads < 1 or (m > 1 and (loads != 2 or not codes or not sums or not shared)):
+            raise RuntimeError(f"Missing streaming or activation staging instructions in {name}")
+        if m in IMMA_M:
+            if (mma != passes * 8 or mma != body.count("IMMA.") or dots
+                    or entries.get(name, "").count(IMMA_PTX) != mma
+                    or ffma != 4 * ((m + 7) // 8)):
+                raise RuntimeError(f"Unexpected IMMA/S32 or correction counts in {name}: {mma}/{ffma}")
+        elif body.count("IMMA.") or dots != loads * 8 * m or (m > 1 and ffma != 4):
+            raise RuntimeError(f"Unexpected IDP.4A.U8.S8 / FFMA counts in {name}: {dots}/{ffma}")
         found.add((m, k))
         variants.append(dict(name=name, m=m, k=k, streaming_loads=loads, mixed_dp4a=dots,
-                             candidate_passes=passes, async_code_copies=body.count("LDGSTS.E.BYPASS.128"),
-                             async_sum_copies=body.count("LDGSTS.E.64"), shared_loads=body.count("LDS.128")))
-    expected = {(m, k) for m in (1, 2, 4, 6, 8, 12, 16) for k in (4096, 6656, 19968)}
-    if found != expected or len(variants) != 22:
-        raise RuntimeError(f"Expected 4 M=1 and 18 multi-token projections, got {len(variants)}")
-    print(f"SASS confirmed LDG.E.EF.128 and IDP.4A.U8.S8 in all {len(variants)} projections", flush=True)
-    if set(attention) != {"global_q4", "swa_ring"}:
-        raise RuntimeError("Expected one global Q4 and one SWA ring attention kernel")
+                             imma_s32=mma, imma_opcode=ops[0] if mma else None, fp32_fma=ffma,
+                             candidate_passes=passes, async_code_copies=codes,
+                             async_sum_copies=sums, shared_loads=shared))
+    expected = {(m, k) for m in DP4A_M + IMMA_M for k in (4096, 6656, 19968)}
+    if (found != expected or len(variants) != 28
+            or sum((v["m"], v["k"]) == (1, 6656) for v in variants) != 2):
+        raise RuntimeError(f"Expected 4 GEMV, 9 DP4A GEMM and 15 IMMA GEMM, got {len(variants)}")
+    print("SASS LDG.E.EF.128 in 28 projections, 13 IDP.4A.U8.S8 and 15 signed IMMA."
+          " PTX verified", IMMA_PTX, flush=True)
+    if set(attention) != {(kind, s) for kind in ("global_q4", "swa_ring") for s in (16, 32)}:
+        raise RuntimeError("Expected both 16- and 32-slot global and SWA kernels")
     if {(v["m"], v["save_logits"]) for v in softcap} != {
-            (m, save) for m in (1, 2, 4, 6, 8, 12, 16) for save in (True, False)}:
+            (m, save) for m in DP4A_M + IMMA_M for save in (True, False)}:
         raise RuntimeError("Missing a softcap specialization")
     for kind, item in attention.items():
         print(f"SASS {kind} BF16 QK and PV: {item}", flush=True)
-    print("SASS all 7 IDs-only softcap kernels store one int64 and no logits", flush=True)
-    result = variants, attention["global_q4"]
-    return (*result, attention["swa_ring"], softcap) if detailed else result
+    print("SASS all 9 IDs-only softcap kernels store one int64 and no logits", flush=True)
+    for kind in ("global_q4", "swa_ring"):
+        attention[kind, 16]["wide"] = attention[kind, 32]
+    result = variants, attention["global_q4", 16]
+    return (*result, attention["swa_ring", 16], softcap) if detailed else result
 
 
 def check_resources(binary: Path, env: dict, registers: dict, *, detailed=False):
     variants, packed, swa, softcap = check_sass(binary, env, detailed=True)
-    for item in [*variants, packed, swa, *softcap]:
+    for item in [*variants, packed, packed["wide"], swa, swa["wide"], *softcap]:
         used = int(registers[item["name"]])
-        limit = 80 if item is swa else 64
+        limit = 80 if item is swa or item is swa["wide"] else 64
         if used > limit:
             raise RuntimeError(f"Register budget exceeded: {item['name']} uses {used} > {limit}")
         item["registers"] = used
     print("PTXAS projection registers by (M,K):",
           sorted((v["m"], v["k"], v["registers"]) for v in variants), flush=True)
-    print("PTXAS global attention registers:", packed["registers"], flush=True)
-    print("PTXAS SWA attention registers:", swa["registers"], flush=True)
+    for kind, kernel in (("global", packed), ("SWA", swa)):
+        print(f"PTXAS {kind} registers (16, 32):", kernel["registers"], kernel["wide"]["registers"],
+              flush=True)
     return (variants, packed, swa, softcap) if detailed else (variants, packed)
 
 
@@ -233,6 +254,7 @@ assert pathlib.Path(ext.__file__).resolve() == pathlib.Path({out.name!r}).resolv
 assert all(callable(getattr(ext, fn)) for fn in {EXPORTS!r})
 assert not torch.cuda.is_initialized()
 print("Max global dynamic shared bytes =", ext.MAX_CARRY_BYTES)
+print("Wide global dynamic shared bytes =", ext.WIDE_GLOBAL_BYTES)
 print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initialized())
 """
         run(tmp, sys.executable, "-B", "-c", probe, "native-first")
@@ -243,11 +265,15 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
     def static_shared(item):
         smem = re.search(r"Function properties for " + re.escape(item["name"])
                          + r"\s+[^\n]+\s+ptxas info[^\n]*?(\d+) bytes smem", log)
-        return int(smem[1])
+        return int(smem[1]) if smem else 0
 
     dynamic = int(re.search(r"Max global dynamic shared bytes = (\d+)", installed)[1])
+    wide = int(re.search(r"Wide global dynamic shared bytes = (\d+)", installed)[1])
     if static_shared(packed) != 44544 or dynamic != 0:
         raise RuntimeError("Expected two 32-row global buffers, 16 staging rows and zero carry")
+    if (wide != 54272 or static_shared(packed["wide"]) != 0
+            or static_shared(swa) != 27136 or static_shared(swa["wide"]) != 36864):
+        raise RuntimeError("Unexpected wide global or SWA shared storage")
     receipt = {
         "torch": str(torch.__version__), "cuda_visible_devices": os.environ["CUDA_VISIBLE_DEVICES"],
         "nvcc": str(nvcc), "msvc": str(cc), "sdk": SDK, "arch": "sm_89",
@@ -258,11 +284,16 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
         "global_attention_shared_bytes": static_shared(packed),
         "global_attention_max_dynamic_bytes": dynamic,
         "swa_attention_shared_bytes": static_shared(swa),
+        "wide_global_attention_shared_bytes": static_shared(packed["wide"]),
+        "wide_global_attention_dynamic_bytes": wide,
+        "wide_swa_attention_shared_bytes": static_shared(swa["wide"]),
         "sass": {
             "global_qk": "HMMA.16816.F32.BF16", "global_pv": "HMMA.16816.F32.BF16",
             "swa_qk": "HMMA.16816.F32.BF16", "swa_pv": "HMMA.16816.F32.BF16",
-            "projection_instructions": ["LDG.E.EF.128", "IDP.4A.U8.S8"],
-            "multi_token_staging": ["LDGSTS.E.BYPASS.128", "LDGSTS.E.64", "LDS.128"],
+            "projection_instructions": ["LDG.E.EF.128", "IDP.4A.U8.S8",
+                                        *sorted({v["imma_opcode"] for v in variants if v["imma_s32"]})],
+            "imma_ptx": IMMA_PTX, "imma_count": sum(v["imma_s32"] > 0 for v in variants),
+            "multi_token_staging": ["LDGSTS.E.BYPASS.128", "LDGSTS.E.64", "LDGSTS.E", "LDS.128"],
             "projection_count": len(variants),
         },
         "projections": variants, "global_attention": packed, "swa_attention": swa, "softcap": softcap,

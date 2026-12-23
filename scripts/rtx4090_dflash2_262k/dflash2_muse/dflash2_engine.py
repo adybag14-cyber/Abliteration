@@ -2,7 +2,7 @@
 
 Construct DFlash2SpeculativeDecoder(target_engine) with a loaded MuseGlimmerW4A8Engine.
 The verifier consumes the root plus accepted proposals. Its final prediction is
-the next pending anchor. One draft graph always injects the *previous* path
+the next pending anchor. Each draft graph injects the *previous* path
 before producing a new tree. Use one request and one calling stream at a time.
 All tensors returned by the drafter are borrowed until the next operation.
 """
@@ -27,6 +27,8 @@ DRAFT_DIR = Path(__file__).resolve().parents[1] / "Muse-Glimmer-1.5-30B-INT4-ass
 TAPS = (0, 12, 24, 36, 48)
 D, F, VOCAB, WINDOW = 6656, 19968, 202048, 2048
 BLOCK, STEPS, MASK, PREFILL_ROWS = 16, 15, 201818, 256
+NODES, PATH, MAX_GRAFT = 32, 32, 8
+NATIVE_M = (1, 2, 4, 6, 8, 12, 16, 24, 32)
 MAX_POSITION = 1 << 20
 BF, INT, LONG = torch.bfloat16, torch.int32, torch.int64
 GIB = 1 << 30
@@ -122,6 +124,22 @@ class Q4(NamedTuple):
         cuda.w4a16_q4_gemm_b1(x, *self, out)
 
 
+def _draft_head(head, hot_vocab_ids):
+    """Freeze a private local-to-global map before slicing the three packed tensors."""
+    if hot_vocab_ids is None:
+        return head, None
+    if (not isinstance(hot_vocab_ids, torch.Tensor) or hot_vocab_ids.dtype != LONG
+            or hot_vocab_ids.ndim != 1 or not 16 <= len(hot_vocab_ids) <= VOCAB
+            or len(hot_vocab_ids) % 16):
+        raise ValueError("Expected a 1D int64 hot vocabulary of size 16..202048 divisible by 16")
+    # Validate once, outside capture and before submitting any indexing kernels.
+    ids = hot_vocab_ids.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
+    if ids.min().item() < 0 or ids.max().item() >= VOCAB or ids.unique().numel() != len(ids):
+        raise ValueError("Hot vocabulary IDs must be unique and in range")
+    ids = ids.to(head.q_lin.device)
+    return Q4(*(x.index_select(0, ids) for x in head)), ids
+
+
 class Layer(NamedTuple):
     input_norm: torch.Tensor
     post_norm: torch.Tensor
@@ -211,23 +229,32 @@ def _unique_bytes(items):
     return sum(stores.values())
 
 
+def _packet_views(packet):
+    # 32 int64 successor IDs, 32 int32 slot indices and one padded int32 count.
+    return packet[:32], packet[32:48].view(INT), packet[48:].view(INT)[:1]
+
+
 class _Scratch:
-    def __init__(self, device):
+    def __init__(self, device, vocab_size=VOCAB):
         def alloc(*shape, dtype=BF):
             return torch.empty(shape, dtype=dtype, device=device)
 
         # Disjoint lifetimes. The input taps, residual output after norm, selector
         # gate and selection results that cross an arena boundary live separately.
-        self.logits = alloc(STEPS, VOCAB)
-        arena = self.logits.flatten()
+        # A [:, :vocab_size] slice of full-width logits is strided. GEMM and
+        # top-k require compact rows even for a 16-entry hot vocabulary.
+        prefix = BLOCK * (2 * D + 1664)
+        arena = alloc(max(STEPS * vocab_size, PREFILL_ROWS * (D + 2048),
+                          prefix + max(BLOCK * 3 * F, BLOCK * 10240 + 2 * cuda.ATTN_PARTIAL_FLOATS)))
+        self.logits = arena[:STEPS * vocab_size].view(STEPS, vocab_size)
         self.prefill_h = arena[:PREFILL_ROWS * D].view(PREFILL_ROWS, D)
         self.prefill_kv = arena[PREFILL_ROWS * D:PREFILL_ROWS * (D + 2048)].view(PREFILL_ROWS, 2048)
         self.h = alloc(BLOCK, D)
         self.slots_h = self.h[1:]
         self.x, self.conv, self.dyn = (
-            t.view(BLOCK, -1) for t in arena[:BLOCK * (2 * D + 1664)].split(
+            t.view(BLOCK, -1) for t in arena[:prefix].split(
                 (BLOCK * D, BLOCK * D, BLOCK * 1664)))
-        work = arena[BLOCK * (2 * D + 1664):]
+        work = arena[prefix:]
         self.qkv = work[:BLOCK * 6144].view(BLOCK, 6144)
         self.attn = work[BLOCK * 6144:BLOCK * 10240].view(BLOCK, 4096)
         self.partial = work[BLOCK * 10240:].view(torch.float32)[:cuda.ATTN_PARTIAL_FLOATS]
@@ -239,19 +266,44 @@ class _Scratch:
         self.cand_ids = alloc(STEPS, 16, dtype=LONG)
         self.values = alloc(STEPS, 16, dtype=torch.float32)
         self.topk = alloc(cuda.TOPK_SCRATCH_WORDS, dtype=INT)
-        self.taps = alloc(BLOCK, 5, D).zero_()
-        self.tokens = alloc(BLOCK, dtype=LONG).zero_()
-        self.masks = alloc(BLOCK, dtype=torch.uint16)
-        self.depths = alloc(BLOCK, dtype=INT).zero_()
-        self.parents = alloc(BLOCK, dtype=INT).fill_(-1)
+        self.taps = alloc(PATH, 5, D).zero_()
+        self.tokens = alloc(NODES, dtype=LONG)
+        self.masks_i32 = alloc(NODES, dtype=INT)
+        self.masks = self.masks_i32  # compatibility with direct kernel callers
+        self.masks_u16 = alloc(BLOCK, dtype=torch.uint16)
+        self.depths = alloc(NODES, dtype=INT)
+        self.parents = alloc(NODES, dtype=INT)
+        self.reset_tree()
+        self.graft_packet = self.graft_tokens = self.graft_len_gpu = None
+        self.tip_query = self.tip_reply = self.tip_tokens = self.tip_len_gpu = None
         self.anchor = alloc(1, dtype=LONG).zero_()
         self.context = alloc(1, dtype=INT).zero_()
         self.start = alloc(1, dtype=INT).zero_()
-        # One 200-byte D2H transfer supplies everything needed by commit_tree.
-        self.packet = alloc(25, dtype=LONG).zero_()
-        self.emitted = self.packet[:16]
-        self.slots = self.packet[16:24].view(INT)
-        self.count = self.packet[24:].view(INT)[:1]
+        # One 392-byte D2H transfer, with the same layout on both sides.
+        self.packet = alloc(49, dtype=LONG).zero_()
+        self.emitted, self.slots, self.count = _packet_views(self.packet)
+
+    def reset_tree(self):
+        # Padding is self-only, including the signed representation of bit 31.
+        self.tokens.zero_()
+        self.depths.zero_()
+        self.parents.fill_(-1)
+        self.masks_i32.copy_(torch.tensor([1 << j for j in range(NODES)], dtype=LONG).int())
+        self.masks_u16.copy_(self.masks_i32[:BLOCK])
+
+    def enable_graft(self):
+        if self.graft_packet is None:
+            self.graft_packet = self.context.new_zeros(2 * MAX_GRAFT + 1)
+            self.graft_tokens = self.graft_packet[:-1].view(LONG)
+            self.graft_len_gpu = self.graft_packet[-1:]
+
+    def enable_tip(self):
+        if self.tip_query is None:
+            self.tip_query = self.anchor.new_zeros(BLOCK + 1)
+            # Global token IDs fit in int32. The last word is the reply length.
+            self.tip_reply = self.context.new_zeros(BLOCK + 1)
+            self.tip_tokens = self.tip_reply[:BLOCK]
+            self.tip_len_gpu = self.tip_reply[BLOCK:]
 
     @property
     def nbytes(self):
@@ -260,16 +312,53 @@ class _Scratch:
 
 def _policy(budget, tau, max_branch, linear_only):
     budget, max_branch, tau = index(budget), index(max_branch), float(tau)
-    if not (1 <= budget <= 16 and 1 <= max_branch <= 16 and 2. ** -149 <= tau <= 3.4028234e38):
-        raise ValueError("Expected budget and max_branch in 1..16 and positive finite FP32 tau")
+    if not (1 <= budget <= NODES and 1 <= max_branch <= 16 and 2. ** -149 <= tau <= 3.4028234e38):
+        raise ValueError("Expected budget in 1..32, max_branch in 1..16 and positive finite FP32 tau")
     return budget, tau, max_branch, bool(linear_only)
 
 
-class DFlash2Engine:
-    """SM89 W4A16 drafter with fixed-address scratch and one replaceable graph."""
+def _graft_limit(max_graft, use_ngram_graft=None, default=0):
+    if max_graft is None:
+        max_graft = default or (6 if use_ngram_graft else 0)
+    limit = index(max_graft)
+    if not 0 <= limit <= MAX_GRAFT:
+        raise ValueError("Expected max_graft in 0..8")
+    return 0 if use_ngram_graft is False else limit
 
-    def __init__(self, target_engine, draft_dir=DRAFT_DIR):
+
+class FastSuffixMatcher:
+    """Index only n-grams with a known continuation, longest then most recent.
+
+    The host index keeps verified history, including the pending anchor.
+    Root queries use 4..6-grams. Tip queries also allow 3-grams and search
+    the speculative spine without adding it to verified history.
+    """
+
+    def __init__(self, prompt_ids=(), max_graft=6):
+        self.max_graft = _graft_limit(max_graft)
+        if isinstance(prompt_ids, torch.Tensor):
+            prompt_ids = prompt_ids.reshape(-1).tolist()
+        self._index = cuda._SuffixIndex(prompt_ids)
+
+    def extend(self, tokens):
+        """Append a batch of verified token IDs, including the new pending anchor."""
+        self._index.extend(tokens)
+
+    def match(self):
+        return self._index.match(self.max_graft)
+
+    def match_after(self, spine_tokens, max_len=16, min_n=3, max_n=6):
+        """Return the continuation of history + spine_tokens without committing any draft IDs."""
+        return self._index.match_after(spine_tokens, max_len, min_n, max_n)
+
+
+class DFlash2Engine:
+    """SM89 W4A16 drafter with fixed-address scratch shared by captured graphs."""
+
+    def __init__(self, target_engine, draft_dir=DRAFT_DIR, *,
+                 hot_vocab_ids: torch.Tensor | None = None, max_graft=None, use_ngram_graft=None):
         self.target = target_engine
+        self.max_graft = _graft_limit(max_graft, use_ngram_graft)
         self.device = target_engine.emb_packed.device
         if self.device.type != "cuda":
             raise ValueError("Load the Muse-Glimmer target on CUDA before constructing the drafter")
@@ -277,30 +366,52 @@ class DFlash2Engine:
         self.emb_scale = target_engine.emb_scale
         self.emb_offset = target_engine.emb_offset
         self.lm_head = target_engine.lm_head
-        self._head = Q4(self.lm_head.q_lin, self.lm_head.scale, self.lm_head.offset)
-        for tensors in ((self.emb_packed, self.emb_scale, self.emb_offset), self._head):
+        full_head = Q4(self.lm_head.q_lin, self.lm_head.scale, self.lm_head.offset)
+        for tensors in ((self.emb_packed, self.emb_scale, self.emb_offset), full_head):
             for x, width, dtype in zip(tensors, (D // 2, 26, 26),
                                        (torch.uint8, torch.float16, torch.float16)):
                 if (x.device != self.device or x.dtype != dtype or not x.is_contiguous()
                         or x.shape != (VOCAB, width)):
                     raise ValueError("Expected packed target embedding and head on the same device")
+        self._head, self.hot_vocab_ids = _draft_head(full_head, hot_vocab_ids)
+        self.hot_head = self._head if self.hot_vocab_ids is not None else None
         self.weights = w = _load_weights(draft_dir, self.device)
         self.layers, self.fc = w.layers, w.fc
         self.k_ring, self.v_ring = (torch.empty((5, 8, WINDOW, 128), device=self.device, dtype=BF)
                                     for _ in range(2))
         self._banks = tuple(zip(self.k_ring.unbind(), self.v_ring.unbind()))
-        self.buf = b = _Scratch(self.device)
+        self.buf = b = _Scratch(self.device, len(self._head.q_lin))
+        if self.max_graft:
+            b.enable_graft()
         self.anchor_gpu, self.ctx_len_gpu = b.anchor, b.context
         self.inject_pos_gpu, self.acc_len_gpu = b.start, b.count
         self.inject_taps = b.taps
         self.weight_bytes = _unique_bytes(w)
         self.kv_bytes = _unique_bytes((self.k_ring, self.v_ring))
-        self.scratch_bytes = b.nbytes
-        self.persistent_bytes = self.weight_bytes + self.kv_bytes + self.scratch_bytes
         self.graph = None
+        self._graphs = {}
+        self._active_budget = None
+        self._use_tip_graft = False
+        self._graph_key = None
         self._stream = None
         self.policy = None
         self._outputs = None
+
+    @property
+    def hot_head_bytes(self):
+        return _unique_bytes(self.hot_head)
+
+    @property
+    def hot_vocab_bytes(self):
+        return self.hot_head_bytes + _unique_bytes(self.hot_vocab_ids)
+
+    @property
+    def scratch_bytes(self):
+        return self.buf.nbytes
+
+    @property
+    def persistent_bytes(self):
+        return self.weight_bytes + self.hot_vocab_bytes + self.kv_bytes + self.scratch_bytes
 
     def _inject(self, flat, start=None):
         b = self.buf
@@ -335,9 +446,11 @@ class DFlash2Engine:
         self.inject_pos_gpu.fill_(end)
         self.acc_len_gpu.zero_()
 
-    def _launch(self, policy):
+    def _launch(self, policy, mask_dtype=INT, max_graft=0, use_tip_graft=False, inject_rows=None):
         b, w = self.buf, self.weights
-        self._inject(b.taps.view(BLOCK, 5 * D))
+        if inject_rows is None:
+            inject_rows = PATH if use_tip_graft else BLOCK
+        self._inject(b.taps[:inject_rows].view(inject_rows, 5 * D))
         cuda.fill_block_embed_raw(b.anchor, MASK, self.emb_packed, self.emb_scale, self.emb_offset, b.x)
         cuda.rms_norm(b.x, self.layers[0].input_norm, b.h)
         for i, (layer, (k, v)) in enumerate(zip(self.layers, self._banks)):
@@ -357,41 +470,73 @@ class DFlash2Engine:
             cuda.grouped_conv_finish_add_norm(b.conv, b.dyn, layer.mlp_base, b.x, next_norm, b.h)
         # Project only slots 1..15. Raw BF16 logits, unit multiplier, no softcap.
         self._head.project(b.slots_h, b.logits)
-        cuda.topk16_vocab(b.logits, b.cand_ids, b.values, b.topk)
+        cuda.topk16_vocab(b.logits, b.cand_ids, b.values, b.topk, b.logits.shape[1], self.hot_vocab_ids)
         cuda.bf16_projection(b.slots_h, w.sel_hidden, b.gate)
         cuda.selector_lattice_tree(b.gate, w.sel_prev, w.sel_next, b.cand_ids, b.values, b.anchor,
-                                   b.tokens, b.masks, b.depths, b.parents, *policy)
+                                   b.tokens, b.masks_i32, b.depths, b.parents, *policy,
+                                   graft_tokens=b.graft_tokens, graft_len_gpu=b.graft_len_gpu,
+                                   max_graft=max_graft, tip_query=b.tip_query if use_tip_graft else None)
+        if mask_dtype == torch.uint16:
+            b.masks_u16.copy_(b.masks_i32[:BLOCK])
 
     @torch.inference_mode()
-    def capture_graph(self, budget=16, tau=2.0, max_branch=8, linear_only=False):
-        """Warm and capture injection, the five layers, target head, top-16 and selection."""
+    def capture_graph(self, budget=16, tau=2.0, max_branch=8, linear_only=False, *,
+                      mask_dtype=None, max_graft=None, use_tip_graft=False, long_ctx_budget=None):
+        """Capture one denoising block per replay, sharing buffers across all policies.
+
+        A tip-enabled request can enter either budget with 17..32 pending
+        rows. Capture both injection sizes up front so a short path still
+        costs one 16-row tile, even immediately after a budget switch.
+        """
         policy = _policy(budget, tau, max_branch, linear_only)
-        if policy == self.policy and self.graph is not None:
+        if mask_dtype is None:
+            mask_dtype = torch.uint16 if budget <= BLOCK else INT
+        if mask_dtype != INT and (mask_dtype != torch.uint16 or budget > BLOCK):
+            raise ValueError("Expected int32 masks, or uint16 at widths up to 16")
+        if use_tip_graft and (budget < 20 or mask_dtype != INT):
+            raise ValueError("Tip grafting requires budget >= 20 and int32 masks")
+        if long_ctx_budget is not None and not 1 <= index(long_ctx_budget) < budget:
+            raise ValueError("Expected a smaller positive long context budget")
+        cap = _graft_limit(max_graft, default=self.max_graft)
+        key = (policy, mask_dtype, cap if budget >= 20 else 0, use_tip_graft, long_ctx_budget)
+        if key == self._graph_key and self.graph is not None:
             return self.graph
+        budgets = (budget,) if long_ctx_budget is None else (budget, long_ctx_budget)
+        sizes = (BLOCK, PATH) if use_tip_graft else (BLOCK,)
+        graphs = {}
         with torch.cuda.device(self.device):
+            if key[2]:
+                self.buf.enable_graft()
+            if use_tip_graft:
+                self.buf.enable_tip()
             current = torch.cuda.current_stream(self.device)
             if self._stream is None:
                 self._stream = torch.cuda.Stream(device=self.device)
             stream, b = self._stream, self.buf
+            masks = b.masks_i32 if mask_dtype == INT else b.masks_u16
             stream.wait_stream(current)
             try:
                 with torch.cuda.stream(stream):
-                    # Deterministic isolated padding for non-native verification widths.
-                    b.tokens.zero_()
-                    b.masks.copy_(torch.tensor([1 << j for j in range(BLOCK)], dtype=torch.uint16))
-                    b.depths.zero_()
-                    b.parents.fill_(-1)
-                    for _ in range(2):
-                        self._launch(policy)
-                    stream.synchronize()
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=stream):
-                        self._launch(policy)
+                    for active in budgets:
+                        b.reset_tree()
+                        outputs = (b.tokens[:active], masks[:active], b.depths[:active])
+                        args = ((active, *policy[1:]), mask_dtype, cap if active >= 20 else 0,
+                                use_tip_graft and active >= 20)
+                        for rows in sizes:
+                            for _ in range(2):
+                                self._launch(*args, inject_rows=rows)
+                            stream.synchronize()
+                            graph = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph, stream=stream):
+                                self._launch(*args, inject_rows=rows)
+                            graphs[active, rows] = graph, outputs
             finally:
                 current.wait_stream(stream)
-        self.policy, self.graph = policy, graph
-        self._outputs = (b.tokens[:policy[0]], b.masks[:policy[0]], b.depths[:policy[0]])
-        return graph
+        self.policy, self._graph_key, self._graphs = policy, key, graphs
+        self._active_budget, self._use_tip_graft = budget, use_tip_graft
+        # Direct callers with no host count must be safe for the longest path.
+        self.graph, self._outputs = graphs[budget, sizes[-1]]
+        return self.graph
 
     @torch.inference_mode()
     def draft_only(self, anchor=None):
@@ -408,20 +553,40 @@ class DFlash2Engine:
         return self.inject_and_draft()
 
     @torch.inference_mode()
-    def inject_and_draft(self):
-        """Replay the same graph at every position and return borrowed verifier inputs."""
+    def inject_and_draft(self, *, budget=None, pending_count=None):
+        """Replay one graph, selecting injection size from the previous commit."""
         if self.graph is None:
             self.capture_graph()
-        self.graph.replay()
-        return self._outputs
+        self._active_budget = self.policy[0] if budget is None else budget
+        if budget is None and pending_count is None:
+            graph, outputs = self.graph, self._outputs
+        else:
+            wide = self._use_tip_graft if pending_count is None else pending_count > BLOCK
+            graph, outputs = self._graphs[self._active_budget, PATH if wide else BLOCK]
+        graph.replay()
+        return outputs
 
     @torch.inference_mode()
-    def match_and_gather_taps(self, preds, taps, budget=None):
+    def apply_tip_graft(self, d15_node, tip_len):
+        """Apply the staged int32 reply on the verifier's input stream."""
+        if tip_len <= 0:
+            return
+        b, budget = self.buf, self._active_budget
+        if not self._use_tip_graft or budget < 20 or not STEPS <= d15_node < budget:
+            raise ValueError("Expected an active tip graph and a depth-15 node")
+        cuda.apply_tip_graft(b.tokens, b.masks_i32, b.depths, b.parents, b.tip_tokens,
+                             b.tip_len_gpu, d15_node, budget)
+
+    @torch.inference_mode()
+    def match_and_gather_taps(self, preds, taps, budget=None, *, max_emit=None):
         """Advance context and keep the *old* start for the next graph's KV scatter."""
         b = self.buf
+        if budget is None:
+            budget = self._active_budget
+        if max_emit is None:
+            max_emit = PATH if self._use_tip_graft and budget >= 20 else BLOCK
         cuda.match_and_gather_taps(preds, b.tokens, b.parents, taps, b.taps, b.slots,
-                                   b.emitted, b.count, b.anchor, b.start, b.context,
-                                   self.policy[0] if budget is None else budget)
+                                   b.emitted, b.count, b.anchor, b.start, b.context, budget, max_emit)
         return b.packet
 
 
@@ -432,17 +597,45 @@ class DFlash2SpeculativeDecoder:
     Graph preparation is excluded from the timings. The prefill seed is the first
     generated token. Decode throughput and mean emission count subsequent tokens,
     including a correction or bonus, and exclude any suffix after EOS.
+
+    At budget >= 20, use_ngram_graft=True enables up to six continuation
+    tokens by default. An explicit max_graft in 0..8 overrides that length.
+    use_tip_graft=True can extend a depth-15 path to depth 31. The optional
+    long context policy takes effect at the start of a verification cycle.
+    A hot vocabulary affects only the draft head. The target always supplies
+    the global greedy predictions used for acceptance and correction.
     """
 
     def __init__(self, target_engine, draft_dir=DRAFT_DIR, *, max_seq_len=262144,
                  budget=16, tau=2.0, max_branch=8, linear_only=False,
-                 spec_engine=None, draft_engine=None):
+                 spec_engine=None, draft_engine=None, use_ngram_graft=None, max_graft=None,
+                 hot_vocab_ids: torch.Tensor | None = None, use_tip_graft: bool = False,
+                 tip_max_len: int = 16, tip_gap_thresh: float = 5.0,
+                 long_ctx_threshold: int | None = None, long_ctx_budget: int = 16):
         self.policy = _policy(budget, tau, max_branch, linear_only)
+        self.use_tip_graft = bool(use_tip_graft)
+        self.tip_max_len, self.tip_gap_thresh = index(tip_max_len), float(tip_gap_thresh)
+        if self.use_tip_graft and budget < 20:
+            raise ValueError("Tip grafting requires budget >= 20 and int32 masks")
+        if not 1 <= self.tip_max_len <= BLOCK or not math.isfinite(self.tip_gap_thresh):
+            raise ValueError("Expected tip_max_len in 1..16 and a finite tip_gap_thresh")
+        self.long_ctx_threshold = None if long_ctx_threshold is None else index(long_ctx_threshold)
+        self.long_ctx_budget = index(long_ctx_budget)
+        if (not 1 <= self.long_ctx_budget <= NODES or
+                (self.long_ctx_threshold is not None and self.long_ctx_threshold < 0)):
+            raise ValueError("Expected long_ctx_budget in 1..32 and a nonnegative long_ctx_threshold")
+        self.long_verify_m = None
+        if self.long_ctx_threshold is not None and self.long_ctx_budget < budget:
+            self.long_verify_m = next(m for m in NATIVE_M if m >= self.long_ctx_budget)
+        limit = _graft_limit(max_graft, use_ngram_graft, getattr(draft_engine, "max_graft", 0))
+        self.max_graft = limit if budget >= 20 else 0
         if spec_engine is None:
             from fast_muse_262k import MuseGlimmer262KSpecEngine
+            width = next(m for m in NATIVE_M if m >= budget)
+            supported = tuple(sorted({1, width, self.long_verify_m or 1}))
             spec_engine = MuseGlimmer262KSpecEngine(
                 target_engine, max_seq_len=max_seq_len, taps=TAPS,
-                save_logits=False, supported_m=(1, 12, 16))
+                save_logits=False, supported_m=supported)
         if (spec_engine.engine is not target_engine or spec_engine.taps != TAPS or
                 spec_engine.save_logits or 1 not in spec_engine.supported_m):
             raise ValueError("Verifier must share the target, capture DFlash-2 taps and disable logits")
@@ -450,55 +643,145 @@ class DFlash2SpeculativeDecoder:
         self.device = spec_engine.device
         # Choose an already-supported native row count. Padding after the active
         # prefix is self-only, and match never considers these rows.
-        widths = [m for m in spec_engine.supported_m if m >= self.policy[0] and m in (1, 2, 4, 6, 8, 12, 16)]
+        widths = [m for m in spec_engine.supported_m if m >= budget and m in NATIVE_M]
         if not widths:
             raise ValueError("No supported verifier width covers the tree budget")
         self.verify_m = min(widths)
+        if self.long_verify_m is not None and self.long_verify_m not in spec_engine.supported_m:
+            raise ValueError(f"Verifier must support long context width M={self.long_verify_m}")
+        self._capture_widths = tuple(sorted({1, self.verify_m, self.long_verify_m or 1}))
+        self.mask_dtype = spec_engine._mask.dtype
+        if self.mask_dtype != INT and (self.mask_dtype != torch.uint16 or self.verify_m > BLOCK):
+            raise ValueError("Verifier needs int32 masks above 16 rows, or uint16/int32 up to 16")
         if draft_engine is None:
-            draft_engine = DFlash2Engine(target_engine, draft_dir)
+            draft_engine = DFlash2Engine(target_engine, draft_dir, hot_vocab_ids=hot_vocab_ids,
+                                         max_graft=self.max_graft)
+        elif hot_vocab_ids is not None and (draft_engine.hot_vocab_ids is None or
+                not torch.equal(draft_engine.hot_vocab_ids, hot_vocab_ids.to(self.device))):
+            raise ValueError("Supplied drafter must already use the requested hot vocabulary")
         if draft_engine.target is not target_engine:
             raise ValueError("The drafter and verifier must share the same target instance")
         self.draft_engine = draft_engine
         b = draft_engine.buf
-        self._verify_inputs = (b.tokens[:self.verify_m], b.masks[:self.verify_m], b.depths[:self.verify_m])
-        self._root_inputs = (b.anchor, b.masks[:1], b.depths[:1])
-        self._host = torch.empty_like(b.packet, device="cpu", pin_memory=True)
-        self._emitted = self._host[:16].numpy()
-        self._slots = self._host[16:24].view(INT).numpy()
-        self._count = self._host[24:].view(INT).numpy()
+        masks = b.masks_i32 if self.mask_dtype == INT else b.masks_u16
+        self._verify_inputs = (b.tokens[:self.verify_m], masks[:self.verify_m], b.depths[:self.verify_m])
+        self._long_inputs = (None if self.long_verify_m is None else
+                             tuple(t[:self.long_verify_m] for t in self._verify_inputs))
+        self._root_inputs = (b.anchor, masks[:1], b.depths[:1])
+        pin = b.packet.is_cuda
+        self._host = torch.empty_like(b.packet, device="cpu", pin_memory=pin)
+        self._emitted, self._slots, self._count = (t.numpy() for t in _packet_views(self._host))
+        if self.max_graft:
+            b.enable_graft()
+            self._graft_host = torch.zeros_like(b.graft_packet, device="cpu", pin_memory=pin)
+            self._graft_ids = self._graft_host[:-1].view(LONG).numpy()
+            self._graft_len = self._graft_host[-1:].numpy()
+        if self.use_tip_graft:
+            b.enable_tip()
+            self._tip_host = torch.empty_like(b.tip_query, device="cpu", pin_memory=pin)
+            self._tip_spine = self._tip_host[1:BLOCK].numpy()  # the index already contains the anchor
+            self._tip_node = self._tip_host[BLOCK:].view(INT)[:1].numpy()
+            self._tip_gap = self._tip_host[BLOCK:].view(torch.float32)[1:].numpy()
+            self._tip_reply = torch.zeros_like(b.tip_reply, device="cpu", pin_memory=pin)
+            self._tip_words = self._tip_reply.numpy()
 
     def capture_graphs(self):
-        self.spec_engine.capture_graphs((1, self.verify_m))
-        self.draft_engine.capture_graph(*self.policy)
+        self.spec_engine.capture_graphs(self._capture_widths)
+        options = dict(mask_dtype=self.mask_dtype, max_graft=self.max_graft)
+        if self.use_tip_graft:
+            options["use_tip_graft"] = True
+        if self._long_inputs is not None:
+            options["long_ctx_budget"] = self.long_ctx_budget
+        self.draft_engine.capture_graph(*self.policy, **options)
 
-    def _decode(self, first, max_new, eos):
+    def _stage_graft(self, suffix):
+        # One pinned 68-byte transfer. The synchronous packet readback at the
+        # end of the previous cycle guarantees the host buffer can be reused.
+        if suffix:
+            self._graft_ids[:len(suffix)] = suffix
+        self._graft_len[0] = len(suffix)
+        self.draft_engine.buf.graft_packet.copy_(self._graft_host, non_blocking=True)
+
+    def _try_tip(self, matcher, budget):
+        draft = self.draft_engine
+        self._tip_host.copy_(draft.buf.tip_query)
+        node = int(self._tip_node[0])
+        if not (STEPS <= node < budget - 1 and float(self._tip_gap[0]) >= self.tip_gap_thresh):
+            return False
+        suffix = matcher.match_after(self._tip_spine.tolist(),
+                                     max_len=min(self.tip_max_len, budget - 1 - node),
+                                     min_n=3, max_n=6)
+        if not suffix:
+            return False
+        self._tip_words[:len(suffix)] = suffix
+        self._tip_words[BLOCK] = len(suffix)
+        draft.buf.tip_reply.copy_(self._tip_reply, non_blocking=True)
+        draft.apply_tip_graft(node, len(suffix))
+        return True
+
+    def _decode(self, first, max_new, eos, matcher=None, stats=None):
         spec, draft = self.spec_engine, self.draft_engine
         b, budget = draft.buf, self.policy[0]
+        inputs = self._verify_inputs
+        capacity = min(spec.max_seq_len, MAX_POSITION)
+        pending = over16 = longest = 0
         out, cycles = [first], 0
         b.anchor.fill_(first)
-        while len(out) < max_new and out[-1] not in eos and spec.position < spec.max_seq_len:
+        if matcher is not None:
+            matcher.extend(out)
+            # The drafter may have been shared with another request. Clear
+            # stale state on the first miss, then skip consecutive misses.
+            had_suffix = True
+        while len(out) < max_new and out[-1] not in eos and spec.position < capacity:
             pos = spec.position
+            if (self._long_inputs is not None and budget != self.long_ctx_budget
+                    and pos >= self.long_ctx_threshold):
+                budget, inputs = self.long_ctx_budget, self._long_inputs
+                if budget < self.long_verify_m:
+                    # Previously active rows are now self-only verifier padding.
+                    b.reset_tree()
+                if budget < 20:
+                    matcher = None
             if pos + BLOCK <= MAX_POSITION:
-                draft.inject_and_draft()
-                preds, taps = spec.verify_step(*self._verify_inputs)
-                packet = draft.match_and_gather_taps(preds, taps, budget)
+                if matcher is not None and self.max_graft:
+                    suffix = matcher.match()
+                    if suffix or had_suffix:
+                        self._stage_graft(suffix)
+                    had_suffix = bool(suffix)
+                if self.use_tip_graft or self._long_inputs is not None:
+                    draft.inject_and_draft(budget=budget, pending_count=pending)
+                else:
+                    draft.inject_and_draft()
+                grafted = (self.use_tip_graft and budget >= 20 and matcher is not None
+                           and pos + PATH <= MAX_POSITION and capacity - pos > BLOCK
+                           and self._try_tip(matcher, budget))
+                preds, taps = spec.verify_step(*inputs)
+                max_emit = PATH if grafted else BLOCK
+                if self.use_tip_graft:
+                    packet = draft.match_and_gather_taps(preds, taps, budget, max_emit=max_emit)
+                else:
+                    packet = draft.match_and_gather_taps(preds, taps, budget)
             else:
                 # No spare rotary positions for a 16-row draft block. Only
                 # the pending anchor is consumed at the model's hard boundary.
                 preds, taps = spec.verify_step(*self._root_inputs)
                 packet = draft.match_and_gather_taps(preds, taps, 1)
+                max_emit = 1
             self._host.copy_(packet)
             accepted = int(self._count[0])
-            if not 1 <= accepted <= budget:
+            if not 1 <= accepted <= min(budget, max_emit):
                 raise RuntimeError(f"Invalid accepted path length {accepted}")
-            take = min(accepted, max_new - len(out), spec.max_seq_len - pos)
+            take = min(accepted, max_new - len(out), capacity - pos)
             emitted = self._emitted[:take].tolist()
             for i, token in enumerate(emitted):
                 if token in eos:
                     take = i + 1
                     del emitted[take:]
                     break
-            spec.commit_tree(self._slots[:take].tolist())
+            if take == accepted and hasattr(spec, "commit_tree_gpu"):
+                spec.commit_tree_gpu(b.slots, b.count, host_count=take)
+            else:
+                spec.commit_tree(self._slots[:take].tolist())
             if take != accepted:
                 # Keep both engines at the same logical boundary on a partial
                 # terminal commit. The prefix of the gathered taps remains valid.
@@ -506,13 +789,20 @@ class DFlash2SpeculativeDecoder:
                 b.context.fill_(pos + take)
                 b.anchor.fill_(emitted[-1])
             out.extend(emitted)
+            if matcher is not None:
+                matcher.extend(emitted)
+            pending = take
+            over16 += accepted > BLOCK
+            longest = max(longest, accepted)
             cycles += 1
+        if stats is not None:
+            stats.update(over16_cycles=over16, max_accepted=longest)
         reason = "eos" if out[-1] in eos else ("length" if len(out) == max_new else "capacity")
         return out, cycles, reason
 
     @torch.inference_mode()
     def generate(self, prompt_ids, max_new_tokens=256, eos_ids=(200001,), chunk_size=1024):
-        """Return generated IDs (including the seed and EOS) and synchronized wall-clock stats."""
+        """Return IDs including the seed and EOS. Acceptance stats precede terminal clipping."""
         limit, chunk_size = index(max_new_tokens), index(chunk_size)
         if limit < 0 or not 1 <= chunk_size <= 1024:
             raise ValueError("Expected max_new_tokens >= 0 and chunk_size in 1..1024")
@@ -520,25 +810,29 @@ class DFlash2SpeculativeDecoder:
         if limit == 0:
             return [], dict(prefill_ms=0., decode_ms=0., tok_per_s=0., mean_emitted=0., cycles=0,
                             peak_vram_gib=torch.cuda.memory_allocated(self.device) / GIB,
-                            generated_tokens=0, decode_tokens=0, finish_reason="length")
+                            generated_tokens=0, decode_tokens=0, finish_reason="length",
+                            over16_cycles=0, max_accepted=0)
         with torch.cuda.device(self.device):
             self.capture_graphs()
             stream = torch.cuda.current_stream(self.device)
             stream.synchronize()
             torch.cuda.reset_peak_memory_stats(self.device)
             before = time.perf_counter()
+            matcher = (FastSuffixMatcher(prompt_ids, self.max_graft)
+                       if self.max_graft or self.use_tip_graft else None)
             first, tail, start = self.spec_engine.prefill_with_taps(
                 prompt_ids, tail_len=WINDOW, chunk_size=chunk_size)
             self.draft_engine.inject_prefill_taps(tail, start)
             del tail
             stream.synchronize()
             middle = time.perf_counter()
-            out, cycles, reason = self._decode(index(first), limit, eos)
+            stats = {}
+            out, cycles, reason = self._decode(index(first), limit, eos, matcher, stats)
             stream.synchronize()
             after = time.perf_counter()
             peak = torch.cuda.max_memory_allocated(self.device)
         decoded = len(out) - 1
-        stats = dict(prefill_ms=(middle - before) * 1000., decode_ms=(after - middle) * 1000.,
+        stats.update(prefill_ms=(middle - before) * 1000., decode_ms=(after - middle) * 1000.,
                      tok_per_s=decoded / (after - middle) if after > middle else 0.,
                      mean_emitted=decoded / cycles if cycles else 0., cycles=cycles,
                      peak_vram_gib=peak / GIB, generated_tokens=len(out), decode_tokens=decoded,

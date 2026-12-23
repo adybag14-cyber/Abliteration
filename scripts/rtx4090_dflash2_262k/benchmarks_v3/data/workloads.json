@@ -1,0 +1,18 @@
+{
+  "code": [
+    "xhigh",
+    "Write a typed Python function that merges timestamped sensor records from several sorted iterators, retaining only the newest reading per sensor per minute. Explain tie handling and give two pytest cases."
+  ],
+  "math_stem": [
+    "xhigh",
+    "A lab has two independent lasers. Each fires once at a uniform random time during a 90 second interval and stays on for 13 and 21 seconds respectively. Compute the exact probability that their light overlaps. Justify your bounds."
+  ],
+  "technical_qa": [
+    "xhigh",
+    "Explain why a columnar analytical database can answer an aggregate quickly but struggle with scattered single-record updates. Compare two ways to handle those updates and describe a workload that would favor each."
+  ],
+  "editing": [
+    "low",
+    "Rewrite this update for the town newsletter in plain English. Preserve all dates and costs, and end with two action items. 'The riverside footbridge was due to reopen May 7. Heavy rain delayed curing by nine days. Inspectors now expect a May 19 opening, contingent on a load test May 17. The original £82,000 budget is unchanged. Cyclists should use Mill Road until the barriers are removed. Residents can send questions to the council before May 15.'"
+  ]
+}

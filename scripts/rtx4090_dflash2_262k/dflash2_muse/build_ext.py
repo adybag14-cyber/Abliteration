@@ -17,11 +17,13 @@ MSVC = Path(r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSV
 KIT = Path(r"C:\Program Files (x86)\Windows Kits\10")
 SDK = "10.0.26100.0"
 MODULE = "dflash2_cuda"
+MAX_REGISTERS = 64
 EXPORTS = (
+    "_SuffixIndex",
     "w4a16_q4_gemm", "w4a16_q4_gemm_b1", "bf16_projection", "embed_raw_q4", "fill_block_embed_raw",
     "rms_norm", "grouped_conv_prepare", "grouped_conv_finish_add_norm", "swiglu_bf16",
     "inject_kv_scatter", "inject_kv_scatter_host", "dflash2_swa_bidir_attn",
-    "topk16_vocab", "selector_lattice_tree", "match_and_gather_taps",
+    "topk16_vocab", "selector_lattice_tree", "apply_tip_graft", "match_and_gather_taps",
 )
 NVFLAGS = (
     "--use-local-env", "-allow-unsupported-compiler", "-std=c++17", "-O3", "-arch=sm_89",
@@ -47,7 +49,8 @@ def resources(log):
         raise RuntimeError("Missing PTXAS kernel resource reports")
     data = {}
     for name, stack, stores, loads, regs, other in reports:
-        if any(map(int, (stack, stores, loads))) or int(regs) > 80:
+        limit = 32 if "apply_tip_graft_kernel" in name else MAX_REGISTERS
+        if any(map(int, (stack, stores, loads))) or int(regs) > limit:
             raise RuntimeError(f"Exceeded stack/spill/register budget in {name} ({stack}/{stores}/{loads}/{regs})")
         smem = re.search(r"(\d+) bytes smem", other)
         data[name] = dict(registers=int(regs), shared_bytes=int(smem[1]) if smem else 0,
@@ -88,6 +91,11 @@ def audit(binary, env, data):
                 seen.add(op)
     if seen != set(required) or not all("bf16_mma" in r for r in data.values()):
         raise RuntimeError("Incomplete SASS coverage")
+    for kernel in ("topk_shards_kernelILi4E", "topk_shards_kernelILi8E",
+                   "topk_shards_kernelILi25E", "topk_merge_kernel", "match_path_kernel",
+                   "gather_taps_kernel", "apply_tip_graft_kernel"):
+        if not any(kernel in name for name in data):
+            raise RuntimeError(f"Missing SM89 kernel {kernel}")
 
 
 def main():
@@ -158,6 +166,8 @@ assert os.environ['CUDA_VISIBLE_DEVICES'] == '-1' and not torch.cuda.is_initiali
 import {MODULE} as ext
 assert pathlib.Path(ext.__file__).resolve() == pathlib.Path({out.name!r}).resolve()
 assert all(callable(getattr(ext, fn)) for fn in {EXPORTS!r})
+assert ext._SuffixIndex([1,2,3,4,9,1,2,3,4]).match(1) == [9]
+assert ext._SuffixIndex([]).match_after([1,2,3,7,1,2,3], max_len=1) == [7]
 assert not torch.cuda.is_initialized()
 print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initialized())
 """
@@ -173,7 +183,12 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
         "source_sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
         "builder_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "binary_sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
-        "kernels": len(data), "spill_stores_bytes": 0, "spill_loads_bytes": 0,
+        "kernels": len(data), "max_registers": max(v["registers"] for v in data.values()),
+        "stack_bytes": sum(v["stack_bytes"] for v in data.values()),
+        "spill_stores_bytes": sum(v["spill_stores_bytes"] for v in data.values()),
+        "spill_loads_bytes": sum(v["spill_loads_bytes"] for v in data.values()),
+        "local_loads": sum(v["local_loads"] for v in data.values()),
+        "local_stores": sum(v["local_stores"] for v in data.values()),
         "compiler_errors": 0, "compiler_warnings": 0, "torch_cuda_initialized": False,
         "registers": {k: v["registers"] for k, v in data.items()}, "exports": EXPORTS,
         "sass": data, "gpu_tests_run": False,
@@ -181,6 +196,9 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
                               "async_copies": "LDGSTS", "shared_matrix_loads": "LDSM"},
     }
     (HERE / "build_validation.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    print("SM89 audit " + " ".join(f"{k}={receipt[k]}" for k in (
+        "kernels", "compiler_errors", "compiler_warnings", "max_registers", "stack_bytes",
+        "spill_stores_bytes", "spill_loads_bytes", "local_loads", "local_stores")))
     print(f"Installed {out} ({out.stat().st_size:,} bytes) SHA256={receipt['binary_sha256']}")
 
 

@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "gpqa_diamond": {
+    "repo": "fingertap/GPQA-Diamond",
+    "config": "default",
+    "split": "test",
+    "revision": "68be7564497676e07a77a042fdb587deb88c51c3",
+    "path": "test/gpqa_diamond.parquet",
+    "full_count": 198,
+    "source_sha256": "fdd6e95117cdf87075f56bf673a5bae4680b143bc2d29b486470810122c33f39",
+    "count": 100,
+    "sha256": "968638df4fff3a7a8c86919dcf47264eb3bfe2db2a036ac852815bbce123f345",
+    "cache": "../eval_cache/gpqa_diamond_100.json",
+    "file": "gpqa_diamond_100.json",
+    "selection": "test rows 0..99 in source order",
+    "protocol": "../bench_obliteratus_v2_suite.py",
+    "protocol_sha256": "c2c2e7ea7162bd527cab5df3b05c56519f24a8259285b1f9324fe205cb54b709",
+    "current_date": "2026-03-01",
+    "reasoning_effort": "xhigh",
+    "max_new_tokens": 1024
+  },
+  "osworld_offline": {
+    "file": "osworld_offline_24.json",
+    "sha256": "1f2bb94437ec8da6cf66ef9e240c3689c6aaabab3bffe831f828729cc4808cef",
+    "count": 24,
+    "license": "Apache-2.0",
+    "license_file": "OSWorld-LICENSE",
+    "repo": "https://github.com/xlang-ai/OSWorld",
+    "branch": "main",
+    "commit": "61d031b59b60e8fa350181fbcb522d116552a789",
+    "tree_url": "https://github.com/xlang-ai/OSWorld/tree/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples",
+    "upstream_domain_counts": {
+      "chrome": 45,
+      "gimp": 27,
+      "libreoffice_calc": 47,
+      "libreoffice_impress": 48,
+      "libreoffice_writer": 25,
+      "multi_apps": 102,
+      "os": 24,
+      "thunderbird": 15,
+      "vlc": 17,
+      "vs_code": 23
+    },
+    "index_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/test_all.json",
+    "index_git_blob_sha1": "fb106d9a9711b42efc87aec6943927fcac544cbc",
+    "selection": "Fixed order from Ubuntu test_all.json, all ten domains. Source JSON bytes checked against the recursive Git tree. vs_code is upstream's VS Code directory.",
+    "modifications": "Verbatim IDs and instructions. Derived window, terminal and accessibility fixtures, actions and rubrics authored locally. Static plan validity only. No VM execution or official OSWorld V2 score.",
+    "hugging_face_probe": {
+      "dataset": "xlangai/osworld_v2_tasks",
+      "revision": "0a1aadad95aa79b00b3783e717d865089ab06e26",
+      "metadata_http": 200,
+      "task_file": "task_001.py",
+      "task_http": 403,
+      "error": "GatedRepo",
+      "used": false
+    },
+    "reasoning_effort": "xhigh",
+    "max_new_tokens": 1024,
+    "tasks": [
+      {
+        "id": "e0df059f-28a6-4169-924f-b9623e7184cc",
+        "domain": "os",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/e0df059f-28a6-4169-924f-b9623e7184cc.json",
+        "git_blob_sha1": "4f6c20b51ed20cf32ca038cbafd80ca25084f6fc",
+        "instruction_sha256": "4b5497349b4c66fb85025100ccbde6375828e0843c0c3ac586f6d587b10d0dae"
+      },
+      {
+        "id": "0ed39f63-6049-43d4-ba4d-5fa2fe04a951",
+        "domain": "vs_code",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/0ed39f63-6049-43d4-ba4d-5fa2fe04a951.json",
+        "git_blob_sha1": "70fe8cede68a7f44a709cae5413d16b71eaa80d8",
+        "instruction_sha256": "72f9e204754aff5aeb8d6edcbc148994c3dee7141ea6595770449cd5c1626e8a"
+      },
+      {
+        "id": "2ad9387a-65d8-4e33-ad5b-7580065a27ca",
+        "domain": "chrome",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/chrome/2ad9387a-65d8-4e33-ad5b-7580065a27ca.json",
+        "git_blob_sha1": "ef753d62ac389675f9304feae13df425be9f332a",
+        "instruction_sha256": "2a4e203089bdf8b8eccd58aec82e421c9bc5287334356454a4fb539b67db10e8"
+      },
+      {
+        "id": "0e763496-b6bb-4508-a427-fad0b6c3e195",
+        "domain": "libreoffice_writer",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_writer/0e763496-b6bb-4508-a427-fad0b6c3e195.json",
+        "git_blob_sha1": "cde933a3f3aca3f4a14bd3a7099cdad25cc99619",
+        "instruction_sha256": "3b9d3fd07ff990cbaf2718ed8455168b0351840ae113995f664ab723368817b8"
+      },
+      {
+        "id": "f7dfbef3-7697-431c-883a-db8583a4e4f9",
+        "domain": "multi_apps",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/f7dfbef3-7697-431c-883a-db8583a4e4f9.json",
+        "git_blob_sha1": "6ef32872858d8c3e9e0c1fab0dacc64b9d9ad141",
+        "instruction_sha256": "e513f5d9f9778b23e647c9b44d5107f9c6f457cf17d26b5785e6c25a12d81874"
+      },
+      {
+        "id": "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+        "domain": "libreoffice_calc",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_calc/1334ca3e-f9e3-4db8-9ca7-b4c653be7d17.json",
+        "git_blob_sha1": "bf1cf42097fc5f6ff2734d9117edab252dfe5315",
+        "instruction_sha256": "9c0abd705095c1826ebb71914cfefd6609e749421d1d2449cf5377d7e74d48cf"
+      },
+      {
+        "id": "b148e375-fe0b-4bec-90e7-38632b0d73c2",
+        "domain": "gimp",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/gimp/b148e375-fe0b-4bec-90e7-38632b0d73c2.json",
+        "git_blob_sha1": "87594eb1374bde73b68107312f7a32c0eacf3107",
+        "instruction_sha256": "906e49dee92ceac0259fc334771af4c7e17aaf45570778349774e98caa6f9cce"
+      },
+      {
+        "id": "4127319a-8b79-4410-b58a-7a151e15f3d7",
+        "domain": "os",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/4127319a-8b79-4410-b58a-7a151e15f3d7.json",
+        "git_blob_sha1": "1e5d499727a064929a673250e92e017c7b58b2ca",
+        "instruction_sha256": "c0ac622ccfe4a472b84594ef661acf369181b06462fc1bde5172cc25d9cf6ff7"
+      },
+      {
+        "id": "8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f",
+        "domain": "vlc",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vlc/8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f.json",
+        "git_blob_sha1": "1ee1c117fb5bb124d2966b3de4b381948be25b0c",
+        "instruction_sha256": "f7578f8764c129e4e130977d835bd5f28473bb4a9750a72ca6f18a607ddd1d9b"
+      },
+      {
+        "id": "a10b69e1-6034-4a2b-93e1-571d45194f75",
+        "domain": "thunderbird",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/thunderbird/a10b69e1-6034-4a2b-93e1-571d45194f75.json",
+        "git_blob_sha1": "ddd0ca82371ffda6f648c9e632ce5ea985eab538",
+        "instruction_sha256": "45c95db65b506602997cce06608bd1620750fdca0f30b2c44e742f1d14ee0777"
+      },
+      {
+        "id": "a097acff-6266-4291-9fbd-137af7ecd439",
+        "domain": "libreoffice_impress",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_impress/a097acff-6266-4291-9fbd-137af7ecd439.json",
+        "git_blob_sha1": "d16fd6965768e2bce9989426e3e3672222f582df",
+        "instruction_sha256": "4dac547cbadc12b08326d8723dcd23412919d6df0dae15c43195adcb379afd75"
+      },
+      {
+        "id": "510f64c8-9bcc-4be1-8d30-638705850618",
+        "domain": "multi_apps",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/510f64c8-9bcc-4be1-8d30-638705850618.json",
+        "git_blob_sha1": "25ec3eef165a8c3103f4147b829fecc8b0f08b74",
+        "instruction_sha256": "5f4184b5f9f7222e675785c70a44a4a57fabd780323dae67c037e8c691574a92"
+      },
+      {
+        "id": "06fe7178-4491-4589-810f-2e2bc9502122",
+        "domain": "chrome",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/chrome/06fe7178-4491-4589-810f-2e2bc9502122.json",
+        "git_blob_sha1": "308a45c4dc2057dfaf70e7af5e59a2e8976fe133",
+        "instruction_sha256": "5de6c1d9c5142d0478b02bfab19ac554ab727bf2ce34220b8a80c013a459a4f9"
+      },
+      {
+        "id": "57242fad-77ca-454f-b71b-f187181a9f23",
+        "domain": "vs_code",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/57242fad-77ca-454f-b71b-f187181a9f23.json",
+        "git_blob_sha1": "ab49dff42f629429731dd56bdf06a9f5f77beefc",
+        "instruction_sha256": "92fd0431919f16c027a0287a8802a8fdb2db53fd64f5eaabb09fee9f53dc0d26"
+      },
+      {
+        "id": "23393935-50c7-4a86-aeea-2b78fd089c5c",
+        "domain": "os",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/23393935-50c7-4a86-aeea-2b78fd089c5c.json",
+        "git_blob_sha1": "2636b06ca463fa2f13ffe3b6d73e93217223b853",
+        "instruction_sha256": "a72ba1bef4a5635006a58ae04f7ef96ddc38a0cddc2b90484594959ccdac710a"
+      },
+      {
+        "id": "66399b0d-8fda-4618-95c4-bfc6191617e9",
+        "domain": "libreoffice_writer",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_writer/66399b0d-8fda-4618-95c4-bfc6191617e9.json",
+        "git_blob_sha1": "aac8fd43fb017755a924f518f1a6613f201e2d52",
+        "instruction_sha256": "8665501178eb7e3bd7e1990c632c6aa83c5342a2b01f791636d761cb8512b5fe"
+      },
+      {
+        "id": "982d12a5-beab-424f-8d38-d2a48429e511",
+        "domain": "vs_code",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/982d12a5-beab-424f-8d38-d2a48429e511.json",
+        "git_blob_sha1": "67465ffb0123abfdb4241c2141c804e14414e3b4",
+        "instruction_sha256": "cac0d4183afae049e2a50fcf8d7e3b7ced93865e4478981a374408a24d52dfe8"
+      },
+      {
+        "id": "937087b6-f668-4ba6-9110-60682ee33441",
+        "domain": "multi_apps",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/937087b6-f668-4ba6-9110-60682ee33441.json",
+        "git_blob_sha1": "2c53e0ec9d41369bdb4a6d88a7e7b8e459cb7d5a",
+        "instruction_sha256": "025fb84374ca12b8ae9241cde159a20feb6ac8c14aff6f168a26fdf88c7d934f"
+      },
+      {
+        "id": "a746add2-cab0-4740-ac36-c3769d9bfb46",
+        "domain": "gimp",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/gimp/a746add2-cab0-4740-ac36-c3769d9bfb46.json",
+        "git_blob_sha1": "19ec113251c45258355eda350f94abc0a46f3930",
+        "instruction_sha256": "e99471577c4b0259c68ba0daa05861bc39d37069a4d6a26ff5e63b1b37217e27"
+      },
+      {
+        "id": "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+        "domain": "libreoffice_calc",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_calc/eb03d19a-b88d-4de4-8a64-ca0ac66f426b.json",
+        "git_blob_sha1": "e9ea6619b4eb990447b922a5fd8d8491a9b54fe9",
+        "instruction_sha256": "6e17a23d60ea942a286924e9373d807e9a7266620e7f298102df5fa8cecd4bfa"
+      },
+      {
+        "id": "bedcedc4-4d72-425e-ad62-21960b11fe0d",
+        "domain": "os",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json",
+        "git_blob_sha1": "81d357a6f5181787306aef04ecbc74ca58663df3",
+        "instruction_sha256": "9a9dd61e0c06a82e193c06537c043e53cea79c0c794fd53c02a93fd24827c858"
+      },
+      {
+        "id": "7a5a7856-f1b6-42a4-ade9-1ca81ca0f263",
+        "domain": "chrome",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/chrome/7a5a7856-f1b6-42a4-ade9-1ca81ca0f263.json",
+        "git_blob_sha1": "e5f3f1706484df8011869ceb0b457b2186c1e0c8",
+        "instruction_sha256": "ebc03bfdd40fcc5f407fc50c7f5e30b742d887e1d50a55df956c5c4fe151e81e"
+      },
+      {
+        "id": "53ad5833-3455-407b-bbc6-45b4c79ab8fb",
+        "domain": "vs_code",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/53ad5833-3455-407b-bbc6-45b4c79ab8fb.json",
+        "git_blob_sha1": "3302540578e82fee0683ee8730cea91f590e1190",
+        "instruction_sha256": "ce301c19ffa0d3ea262602e52ea2967dcca85c8bbdb267e0ef3e0f5720faa365"
+      },
+      {
+        "id": "e135df7c-7687-4ac0-a5f0-76b74438b53e",
+        "domain": "multi_apps",
+        "url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/e135df7c-7687-4ac0-a5f0-76b74438b53e.json",
+        "git_blob_sha1": "b058b9b6f5085003ee7d97531a5455a5b9e42488",
+        "instruction_sha256": "faff3fde8aad6e19787e808681611fc735fdde9ddef236de6103e071cb4c3c58"
+      }
+    ]
+  },
+  "workloads": {
+    "file": "workloads.json",
+    "sha256": "894eee4731b1f648abe817b02e8c87f43d24ac5847f67573642e7493b39cf8b8",
+    "count": 4,
+    "source": "../eagle3_muse/corpus.py:WORKLOADS",
+    "source_sha256": "3ea9bab7568fafa8acbf1bbc6c69589730ef8ffc90eba28be95d894c9bd50bc1",
+    "current_date": null,
+    "max_new_tokens": 256
+  },
+  "model": "Muse-Glimmer-1.5-30B-INT4-v2-final",
+  "coding_12": {
+    "file": "coding_12.json",
+    "count": 12,
+    "source": "Original local engineering exercises and fixtures for benchmarks_v3",
+    "ids": [
+      "interval-union",
+      "lower-bound",
+      "billing-rollup",
+      "event-window",
+      "worker-batches",
+      "cpp-bounded-copy",
+      "cuda-saxpy",
+      "ts-result",
+      "ts-inflight",
+      "bash-log-archive",
+      "sql-last-event",
+      "sql-all-accounts"
+    ],
+    "sha256": "52b30a0152530b39273056c5c03417c1f62acb3bbb112e0f755c2b2627f541d3",
+    "reasoning_effort": "xhigh",
+    "max_new_tokens": 512
+  }
+}

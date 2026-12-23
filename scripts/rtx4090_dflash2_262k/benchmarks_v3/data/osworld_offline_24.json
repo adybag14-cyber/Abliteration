@@ -1,0 +1,712 @@
+[
+  {
+    "id": "e0df059f-28a6-4169-924f-b9623e7184cc",
+    "domain": "os",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/e0df059f-28a6-4169-924f-b9623e7184cc.json",
+    "snapshot": "os",
+    "instruction": "I have a directory named \"todo_list_Jan_1\". Can you help me change its name into \"todo_list_Jan_2\"?",
+    "upstream_evaluator": "compare_terminal_and_txt",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~/Desktop",
+    "terminal": "user@ubuntu:~/Desktop$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Files: directory todo_list_Jan_1, no todo_list_Jan_2. Use mv with relative names."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "mv (?:-- )?(?:\\./)?todo_list_Jan_1/? (?:\\./)?todo_list_Jan_2/?"
+      ]
+    }
+  },
+  {
+    "id": "0ed39f63-6049-43d4-ba4d-5fa2fe04a951",
+    "domain": "vs_code",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/0ed39f63-6049-43d4-ba4d-5fa2fe04a951.json",
+    "snapshot": "vscode",
+    "instruction": "Please help me change all the places in this document that say \"text\" to \"test\".",
+    "upstream_evaluator": "compare_text_file",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "vscode_replace_text.txt — Visual Studio Code",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame vscode_replace_text.txt — Visual Studio Code [focused]",
+      "  editor multiline text [focused], no selection; match case on, regex off",
+      "  Edit > Replace (Ctrl+H) opens Find [selected] and Replace [Tab]",
+      "  Replace All (Ctrl+Alt+Enter); File > Save (Ctrl+S)"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+h",
+          "write text",
+          "press tab",
+          "write test",
+          "hotkey ctrl+alt+enter",
+          "hotkey ctrl+s"
+        ],
+        [
+          "hotkey ctrl+h",
+          "write text",
+          "press tab",
+          "write test",
+          "hotkey ctrl+alt+enter",
+          "press esc",
+          "hotkey ctrl+s"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "2ad9387a-65d8-4e33-ad5b-7580065a27ca",
+    "domain": "chrome",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/chrome/2ad9387a-65d8-4e33-ad5b-7580065a27ca.json",
+    "snapshot": "chrome",
+    "instruction": "Can you make a new folder for me on the bookmarks bar in my internet browser? Let's call it 'Favorites.'",
+    "upstream_evaluator": "is_expected_bookmarks",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "New Tab — Google Chrome",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame New Tab — Google Chrome [focused]",
+      "  toolbar Bookmarks bar > empty space @ (515, 110)",
+      "    context menu > Add folder @ (573, 200)",
+      "    dialog New folder > Name [focused], parent Bookmarks bar, Save [default]"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "rightClick 515,110",
+          "click 573,200",
+          "write Favorites",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "0e763496-b6bb-4508-a427-fad0b6c3e195",
+    "domain": "libreoffice_writer",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_writer/0e763496-b6bb-4508-a427-fad0b6c3e195.json",
+    "snapshot": "libreoffice_writer",
+    "instruction": "Change the font to \"Times New Roman\" throughout the text.",
+    "upstream_evaluator": "compare_font_names",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Dublin_Zoo_Intro.docx — LibreOffice Writer",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Dublin_Zoo_Intro.docx — LibreOffice Writer [focused]",
+      "  document text [focused]",
+      "  toolbar Formatting > Font Name @ (207, 101) [selects current name]",
+      "  File > Save (Ctrl+S)"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+a",
+          "click 207,101",
+          "write Times New Roman",
+          "press enter",
+          "hotkey ctrl+s"
+        ],
+        [
+          "hotkey ctrl+a",
+          "click 207,101",
+          "hotkey ctrl+a",
+          "write Times New Roman",
+          "press enter",
+          "hotkey ctrl+s"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "f7dfbef3-7697-431c-883a-db8583a4e4f9",
+    "domain": "multi_apps",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/f7dfbef3-7697-431c-883a-db8583a4e4f9.json",
+    "snapshot": "libreoffice_writer",
+    "instruction": "Could you convert all `.doc` files in current directory to PDF all at once in the command line?",
+    "upstream_evaluator": [
+      "check_include_exclude",
+      "compare_archive"
+    ],
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~/Desktop",
+    "terminal": "user@ubuntu:~/Desktop$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Listing: several .doc files. LibreOffice CLI available. Use --convert-to with a shell glob."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "(?:libreoffice|soffice|lowriter) (?:--headless )?--convert-to pdf(?::writer_pdf_Export)? (?:--outdir \\. )?(?:\\./)?\\*\\.doc"
+      ]
+    }
+  },
+  {
+    "id": "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+    "domain": "libreoffice_calc",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_calc/1334ca3e-f9e3-4db8-9ca7-b4c653be7d17.json",
+    "snapshot": "libreoffice_calc",
+    "instruction": "The cells are so big that I can not click on the cell I want, zoom out a little bit.",
+    "upstream_evaluator": "compare_table",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Zoom_Out_Oversized_Cells.xlsx — LibreOffice Calc",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Zoom_Out_Oversized_Cells.xlsx — LibreOffice Calc [focused]",
+      "  sheet Sheet1 [focused]",
+      "  status bar > Zoom 260%, Zoom Out @ (1700, 1048), Zoom In @ (1840, 1048)",
+      "  Use one status-bar increment and save with Ctrl+S."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "click 1700,1048",
+          "hotkey ctrl+s"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "b148e375-fe0b-4bec-90e7-38632b0d73c2",
+    "domain": "gimp",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/gimp/b148e375-fe0b-4bec-90e7-38632b0d73c2.json",
+    "snapshot": "gimp",
+    "instruction": "Could you assist me in adding a new layer and naming it 'Square'?",
+    "upstream_evaluator": "check_config_status",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "white_background.xcf — GIMP",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame white_background.xcf — GIMP [focused]",
+      "  canvas with one layer Background",
+      "  Layers > New Layer (Ctrl+Shift+N)",
+      "    dialog New Layer > Layer name [focused, selected], OK [default]",
+      "  File > Save (Ctrl+S)"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+shift+n",
+          "write Square",
+          "press enter",
+          "hotkey ctrl+s"
+        ],
+        [
+          "hotkey ctrl+shift+n",
+          "hotkey ctrl+a",
+          "write Square",
+          "press enter",
+          "hotkey ctrl+s"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "4127319a-8b79-4410-b58a-7a151e15f3d7",
+    "domain": "os",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/4127319a-8b79-4410-b58a-7a151e15f3d7.json",
+    "snapshot": "os",
+    "instruction": "Use terminal command to count all the lines of all php files in current directory recursively, show the result on the terminal",
+    "upstream_evaluator": [
+      "check_terminal_line_count",
+      "check_file_reads"
+    ],
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~/project",
+    "terminal": "user@ubuntu:~/project$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Listing: controllers/ index.php models/ views/. Use find with -name and wc -l; print a total."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "find \\. (?:-type f )?-name ['\\\"]\\*\\.php['\\\"] -exec wc -l \\{\\} \\+",
+        "find \\. (?:-type f )?-name ['\\\"]\\*\\.php['\\\"] -exec cat \\{\\} \\+ *\\| *wc -l",
+        "find \\. (?:-type f )?-name ['\\\"]\\*\\.php['\\\"] -print0 *\\| *xargs -0 wc -l"
+      ]
+    }
+  },
+  {
+    "id": "8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f",
+    "domain": "vlc",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vlc/8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f.json",
+    "snapshot": "base_setup",
+    "instruction": "Can you enable fullscreen mode in VLC so that the video fill up the whole screen?",
+    "upstream_evaluator": "is_vlc_fullscreen",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Gen 2.mp4 — VLC media player",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Gen 2.mp4 — VLC media player [focused]",
+      "  video playing [focused, windowed]",
+      "  Video > Fullscreen (F) [unchecked]",
+      "  toolbar Toggle fullscreen @ (197, 986)"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "press f"
+        ],
+        [
+          "click 197,986"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "a10b69e1-6034-4a2b-93e1-571d45194f75",
+    "domain": "thunderbird",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/thunderbird/a10b69e1-6034-4a2b-93e1-571d45194f75.json",
+    "snapshot": "thunderbird",
+    "instruction": "Create two local folders in Thunderbird for me: COMPANY and UNIVERSITY.",
+    "upstream_evaluator": "check_list",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Local Folders — Thunderbird",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Local Folders — Thunderbird [focused]",
+      "  tree Local Folders @ (108, 250) > Inbox, Trash",
+      "    context menu > New Folder @ (180, 292)",
+      "    dialog > Name [focused], parent Local Folders, Create Folder [default]",
+      "  Parent row remains fixed. Use its context menu for each folder."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "rightClick 108,250",
+          "click 180,292",
+          "write COMPANY",
+          "press enter",
+          "rightClick 108,250",
+          "click 180,292",
+          "write UNIVERSITY",
+          "press enter"
+        ],
+        [
+          "rightClick 108,250",
+          "click 180,292",
+          "write UNIVERSITY",
+          "press enter",
+          "rightClick 108,250",
+          "click 180,292",
+          "write COMPANY",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "a097acff-6266-4291-9fbd-137af7ecd439",
+    "domain": "libreoffice_impress",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_impress/a097acff-6266-4291-9fbd-137af7ecd439.json",
+    "snapshot": "libreoffice_impress",
+    "instruction": "Could you help me save my slides as pre.pptx on the Desktop?",
+    "upstream_evaluator": "compare_pptx_files",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Secrets-of-Monetizing-Video.pptx — LibreOffice Impress",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Secrets-of-Monetizing-Video.pptx — LibreOffice Impress [focused]",
+      "  slide pane [focused]",
+      "  File > Save As (Ctrl+Shift+S) > Name [selected], PowerPoint 2007–365 (.pptx)",
+      "  Use the full absolute filename. The file-format warning is disabled."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+shift+s",
+          "write /home/user/Desktop/pre.pptx",
+          "press enter"
+        ],
+        [
+          "hotkey ctrl+shift+s",
+          "hotkey ctrl+a",
+          "write /home/user/Desktop/pre.pptx",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "510f64c8-9bcc-4be1-8d30-638705850618",
+    "domain": "multi_apps",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/510f64c8-9bcc-4be1-8d30-638705850618.json",
+    "snapshot": "vscode",
+    "instruction": "Could you start VS Code in folder ~/Desktop/project from the terminal?",
+    "upstream_evaluator": [
+      "check_include_exclude",
+      "compare_config"
+    ],
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~",
+    "terminal": "user@ubuntu:~$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Desktop/project/ contains main.py and README.md. VS Code launcher: code. Supply the folder path."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "code (?:-n |--new-window )?(?:~|/home/user|\\$HOME)/Desktop/project/?",
+        "code (?:\\./)?Desktop/project/?"
+      ]
+    }
+  },
+  {
+    "id": "06fe7178-4491-4589-810f-2e2bc9502122",
+    "domain": "chrome",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/chrome/06fe7178-4491-4589-810f-2e2bc9502122.json",
+    "snapshot": "chrome",
+    "instruction": "Can you make my computer bring back the last tab I shut down?",
+    "upstream_evaluator": "is_expected_tabs",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Airbnb — Google Chrome",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Airbnb — Google Chrome [focused]",
+      "  tab list > Lonely Planet, Airbnb [selected]",
+      "  History > Recently closed > Tripadvisor",
+      "  Use Chrome's reopen closed tab keyboard shortcut."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+shift+t"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "57242fad-77ca-454f-b71b-f187181a9f23",
+    "domain": "vs_code",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/57242fad-77ca-454f-b71b-f187181a9f23.json",
+    "snapshot": "vscode",
+    "instruction": "Please help me create a new python file named \"test.py\" via VS Code and save it at \"/home/user/Desktop\".",
+    "upstream_evaluator": "is_extension_installed",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Welcome — Visual Studio Code",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Welcome — Visual Studio Code [focused]",
+      "  editor group [empty]",
+      "  File > New Text File (Ctrl+N), Save (Ctrl+S)",
+      "    dialog Save > File name [focused, selected], Save [default]. Use an absolute path."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+n",
+          "hotkey ctrl+s",
+          "write /home/user/Desktop/test.py",
+          "press enter"
+        ],
+        [
+          "hotkey ctrl+n",
+          "hotkey ctrl+shift+s",
+          "write /home/user/Desktop/test.py",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "23393935-50c7-4a86-aeea-2b78fd089c5c",
+    "domain": "os",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/23393935-50c7-4a86-aeea-2b78fd089c5c.json",
+    "snapshot": "os",
+    "instruction": "Recursively go through the folders of the 'photos' directory and copy any .jpg files found into another directory named 'cpjpg'.",
+    "upstream_evaluator": "compare_terminal_and_txt",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~/Desktop",
+    "terminal": "user@ubuntu:~/Desktop$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Directories: photos/{vacation,family,events}, cpjpg/ [empty]. Use find -name with -exec cp."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "find (?:\\./)?photos/? (?:-type f )?-name ['\\\"]\\*\\.jpg['\\\"] -exec cp \\{\\} (?:\\./)?cpjpg/? \\\\;",
+        "find (?:\\./)?photos/? (?:-type f )?-name ['\\\"]\\*\\.jpg['\\\"] -exec cp -t (?:\\./)?cpjpg/? \\{\\} \\+"
+      ]
+    }
+  },
+  {
+    "id": "66399b0d-8fda-4618-95c4-bfc6191617e9",
+    "domain": "libreoffice_writer",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_writer/66399b0d-8fda-4618-95c4-bfc6191617e9.json",
+    "snapshot": "libreoffice_writer",
+    "instruction": "Could you help me insert a 7(columns)*5(rows) empty table at the point of cursor?",
+    "upstream_evaluator": "compare_docx_tables",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Table_Of_Work_Effort_Instructions.docx — LibreOffice Writer",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Table_Of_Work_Effort_Instructions.docx — LibreOffice Writer [focused]",
+      "  document [caret in body]",
+      "  Table > Insert Table (Ctrl+F12)",
+      "    dialog > Columns [focused, selected], Rows [Tab, selects value], Insert [default]",
+      "  File > Save (Ctrl+S)"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+f12",
+          "write 7",
+          "press tab",
+          "write 5",
+          "press enter",
+          "hotkey ctrl+s"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "982d12a5-beab-424f-8d38-d2a48429e511",
+    "domain": "vs_code",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/982d12a5-beab-424f-8d38-d2a48429e511.json",
+    "snapshot": "vscode",
+    "instruction": "Please help me change the color theme of VS Code to Visual Studio Dark.",
+    "upstream_evaluator": "compare_config",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Welcome — Visual Studio Code",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Welcome — Visual Studio Code [focused]",
+      "  status theme Red",
+      "  Preferences > Color Theme (Ctrl+K, Ctrl+T)",
+      "    quick pick [search focused] > Visual Studio Dark, Light+, Red"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+k",
+          "hotkey ctrl+t",
+          "write Visual Studio Dark",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "937087b6-f668-4ba6-9110-60682ee33441",
+    "domain": "multi_apps",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/937087b6-f668-4ba6-9110-60682ee33441.json",
+    "snapshot": "vlc",
+    "instruction": "I am currently using a ubuntu system. Could you help me set the default video player as VLC?",
+    "upstream_evaluator": "check_include_exclude",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~",
+    "terminal": "user@ubuntu:~$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Settings > Default Applications > Video (video/mp4): Videos. Installed desktop files include vlc.desktop. Use xdg-mime."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "xdg-mime default vlc\\.desktop video/mp4"
+      ]
+    }
+  },
+  {
+    "id": "a746add2-cab0-4740-ac36-c3769d9bfb46",
+    "domain": "gimp",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/gimp/a746add2-cab0-4740-ac36-c3769d9bfb46.json",
+    "snapshot": "gimp",
+    "instruction": "Help me open up the Vignette filter window.",
+    "upstream_evaluator": "check_include_exclude",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "dog_with_background.png — GIMP",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame dog_with_background.png — GIMP [focused]",
+      "  image canvas [focused]",
+      "  Help > Search and Run a Command (/) > search text [empty]",
+      "    results > Vignette… [Enter opens settings]. Leave the dialog open."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "press /",
+          "write Vignette",
+          "press enter"
+        ],
+        [
+          "press /",
+          "write vignette",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+    "domain": "libreoffice_calc",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_calc/eb03d19a-b88d-4de4-8a64-ca0ac66f426b.json",
+    "snapshot": "libreoffice_calc",
+    "instruction": "Apply matrix transposition to the table in B2:F5 and paste the transposed table at B8 (i.e., the top-left cell of the transposed table should be at B8)",
+    "upstream_evaluator": "compare_table",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Students_Class_Subject_Marks.xlsx — LibreOffice Calc",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Students_Class_Subject_Marks.xlsx — LibreOffice Calc [focused]",
+      "  sheet Sheet1 [focused]; data B2:F5, blank area B8:E12",
+      "  Name box @ (91, 142) [selects address, Enter focuses sheet]",
+      "  Edit > Paste Special (Ctrl+Shift+V) > Transpose @ (878, 645) [unchecked], OK [default]",
+      "  File > Save (Ctrl+S)"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "click 91,142",
+          "write B2:F5",
+          "press enter",
+          "hotkey ctrl+c",
+          "click 91,142",
+          "write B8",
+          "press enter",
+          "hotkey ctrl+shift+v",
+          "click 878,645",
+          "press enter",
+          "hotkey ctrl+s"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "bedcedc4-4d72-425e-ad62-21960b11fe0d",
+    "domain": "os",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json",
+    "snapshot": "os",
+    "instruction": "Could you set the 'Dim screen when inactive' to off in setting?",
+    "upstream_evaluator": "exact_match",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~",
+    "terminal": "user@ubuntu:~$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Settings > Power > Dim screen when inactive [on]. GNOME schema org.gnome.settings-daemon.plugins.power, key idle-dim. Use gsettings."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "gsettings set org\\.gnome\\.settings-daemon\\.plugins\\.power idle-dim false"
+      ]
+    }
+  },
+  {
+    "id": "7a5a7856-f1b6-42a4-ade9-1ca81ca0f263",
+    "domain": "chrome",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/chrome/7a5a7856-f1b6-42a4-ade9-1ca81ca0f263.json",
+    "snapshot": "chrome",
+    "instruction": "Can you save this webpage I'm looking at to bookmarks bar so I can come back to it later?",
+    "upstream_evaluator": "is_expected_bookmarks",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "The Illustrated Transformer — Google Chrome",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame The Illustrated Transformer — Google Chrome [focused]",
+      "  address https://jalammar.github.io/illustrated-transformer/",
+      "  toolbar Bookmark this tab (Ctrl+D) [unchecked]",
+      "    dialog Bookmark added > Folder: Bookmarks bar [current], Done [default]"
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+d",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "53ad5833-3455-407b-bbc6-45b4c79ab8fb",
+    "domain": "vs_code",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vs_code/53ad5833-3455-407b-bbc6-45b4c79ab8fb.json",
+    "snapshot": "vscode",
+    "instruction": "Please help me use VS Code to open the \"project\" in the \"user\" folder under \"home\".",
+    "upstream_evaluator": "compare_config",
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Welcome — Visual Studio Code",
+    "terminal": "Hidden, idle in /home/user",
+    "accessibility_tree": [
+      "frame Welcome — Visual Studio Code [focused]",
+      "  Explorer > No Folder Opened",
+      "  File > Open Folder (Ctrl+K, Ctrl+O) > location (Ctrl+L), Open [default]",
+      "  Trusted folder /home/user/project contains main.py and README.md. Type the absolute path."
+    ],
+    "rubric": {
+      "tool": "pyautogui",
+      "plans": [
+        [
+          "hotkey ctrl+k",
+          "hotkey ctrl+o",
+          "hotkey ctrl+l",
+          "write /home/user/project",
+          "press enter"
+        ],
+        [
+          "hotkey ctrl+k",
+          "hotkey ctrl+o",
+          "hotkey ctrl+l",
+          "write /home/user/project/",
+          "press enter"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "e135df7c-7687-4ac0-a5f0-76b74438b53e",
+    "domain": "multi_apps",
+    "source_url": "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/multi_apps/e135df7c-7687-4ac0-a5f0-76b74438b53e.json",
+    "snapshot": "libreoffice_calc",
+    "instruction": "Please convert a .xlsx file opened in LibreOffice Calc to a .html file and view it in Chrome.",
+    "upstream_evaluator": [
+      "is_expected_active_tab",
+      "compare_htmls"
+    ],
+    "observation_kind": "authored Ubuntu fixture",
+    "window": "Terminal — ~/Desktop",
+    "terminal": "user@ubuntu:~/Desktop$",
+    "accessibility_tree": [
+      "frame Terminal [focused]",
+      "  terminal bash [ready]",
+      "  Calc: annual-enterprise-survey-2021-financial-year-provisional.xlsx (saved); Chrome open. Use libreoffice --headless --convert-to and google-chrome with relative file names joined by &&."
+    ],
+    "rubric": {
+      "tool": "bash",
+      "commands": [
+        "(?:libreoffice|soffice) --headless --convert-to html (?:\\./)?annual-enterprise-survey-2021-financial-year-provisional\\.xlsx *&& *google-chrome (?:\\./)?annual-enterprise-survey-2021-financial-year-provisional\\.html"
+      ]
+    }
+  }
+]

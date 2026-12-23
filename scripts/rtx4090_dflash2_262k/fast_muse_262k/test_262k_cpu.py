@@ -4,6 +4,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from contextlib import nullcontext
+import ctypes
 import hashlib
 import json
 from pathlib import Path
@@ -39,7 +40,7 @@ from fast_muse_262k import build_ext, long_spec_engine as engine, prefill
 from fast_muse_262k import verify_and_bench_262k as runner
 from fast_muse_262k.layout import (
     DFLASH2_TAPS, DIM, FFN, GIB, LAYERS, NATIVE_M, STAGE, SUPPORTED_M, TAPS, VOCAB, WINDOW,
-    _validate_layout, cache_layout, linear_layout, native_rows, pack_q4, storage,
+    _validate_layout, cache_layout, linear_layout, mask_tensor, native_rows, pack_q4, storage,
     tree_layout, unpack_q4,
 )
 from fast_muse_262k.long_spec_engine import MuseGlimmer262KSpecEngine, cuda
@@ -67,7 +68,7 @@ def run_interpreter():
         if packed:
             kc, km = pack_q4(val)
         else:
-            kc = torch.full((2064, 128), float("nan"), dtype=torch.bfloat16)
+            kc = torch.full((WINDOW + STAGE, 128), float("nan"), dtype=torch.bfloat16)
             kc[torch.arange(p - WINDOW, p) & 2047] = val[p-WINDOW:p]
             km = kc
         out = torch.zeros_like(q, dtype=torch.float32)
@@ -99,6 +100,10 @@ class Build(unittest.TestCase):
         self.assertEqual(report["global_attention_max_dynamic_bytes"], cuda.MAX_CARRY_BYTES)
         self.assertLessEqual(report["global_attention_shared_bytes"], 48*1024)
         self.assertEqual(report["swa_attention_shared_bytes"], 27136)
+        self.assertEqual(report["wide_global_attention_shared_bytes"], 0)
+        self.assertEqual(report["wide_global_attention_dynamic_bytes"], cuda.WIDE_GLOBAL_BYTES)
+        self.assertEqual(cuda.WIDE_GLOBAL_BYTES, 54272)
+        self.assertEqual(report["wide_swa_attention_shared_bytes"], 36864)
         self.assertEqual(report["spill_stores_bytes"] + report["spill_loads_bytes"], 0)
         self.assertEqual(report["kernels"], len(report["registers"]))
         self.assertTrue(all(callable(getattr(cuda, name)) for name in build_ext.EXPORTS))
@@ -109,19 +114,27 @@ class Build(unittest.TestCase):
         self.assertEqual(softcap, report["softcap"])
         self.assertEqual(projections, report["projections"])
         self.assertTrue(all(v["registers"] <= 64 for v in projections))
-        self.assertLessEqual(packed["registers"], 64)
-        self.assertEqual((packed["qk_mma"], packed["pv_mma"], packed["probability_transposes"]),
-                         (16, 16, 4))
-        for kernel, mma, barriers in ((packed, 32, 1), (swa, 64, 1)):
-            self.assertEqual((kernel["bf16_mma"], kernel["tf32_mma"], kernel["block_barriers"]),
-                             (mma, 0, barriers))
-            self.assertGreaterEqual(kernel["streaming_loads"], 2)
-            self.assertLessEqual(kernel["registers"], 80)
+        self.assertEqual(len(projections), 28)
+        self.assertEqual({(v["m"], v["k"]) for v in projections if v["imma_s32"]},
+                         {(m, k) for m in (8, 12, 16, 24, 32) for k in (4096, DIM, FFN)})
+        for v in projections:
+            self.assertEqual(bool(v["mixed_dp4a"]), v["m"] <= 6)
+            self.assertGreater(v["streaming_loads"], 0)
+        for narrow, mma, regs in ((packed, 16, 64), (swa, 32, 80)):
+            for stage, kernel in ((16, narrow), (32, narrow["wide"])):
+                self.assertEqual(kernel["max_stage"], stage)
+                self.assertEqual((kernel["qk_mma"], kernel["pv_mma"]), (mma, mma))
+                self.assertEqual((kernel["bf16_mma"], kernel["tf32_mma"], kernel["block_barriers"]),
+                                 (2 * mma, 0, 1))
+                self.assertGreaterEqual(kernel["streaming_loads"], 2)
+                self.assertLessEqual(kernel["registers"], regs)
+                if narrow is packed:
+                    self.assertEqual(kernel["probability_transposes"], 4)
         self.assertEqual(len(softcap), 2 * len(NATIVE_M))
         for variant in softcap:
             self.assertEqual(variant["id_stores"], 1)
             self.assertEqual(bool(variant["logits_stores"]), variant["save_logits"])
-        self.assertEqual((cuda.SPLITS, cuda.PART, cuda.STRIDE), (128, 132, 2064))
+        self.assertEqual((cuda.SPLITS, cuda.PART, cuda.STRIDE, cuda.STAGE), (128, 132, 2080, 32))
         STATS["binary_sha256"] = sha(binary)
         STATS["kernel_count"] = report["kernels"]
 
@@ -144,6 +157,7 @@ class Build(unittest.TestCase):
             (cuda.attention_global_q4_tree_m_b1, (x, x, [x] * 4, *([x] * 8))),
             (cuda.prefill_write_q4_kv_b1, ([x, x], 0, x, x)),
             (cuda.kv_commit_262k_b1, ([x, x], [x] * 4, x, [0])),
+            (cuda.kv_commit_262k_gpu_b1, ([x, x], [x] * 4, x, x, x, True)),
             (cuda.gather_262k_b1, ([x, x], 0, 1, x, x)),
             (cuda.softcap_argmax_m_b1, (x, None, x)),
         ):
@@ -264,7 +278,123 @@ def tiled_cpu(q, k, v, p, path, packed):
     return (merge(num*w[..., None]) * merge(mass*w).reciprocal()[:, None]).bfloat16()
 
 
+def center4(words):
+    """Return four signed bytes per packed little-endian word."""
+    b = words.long() & 0x0f0f0f0f
+    return ((b + 0x78787878) ^ 0x80808080).int().contiguous().view(torch.int8)
+
+
+def imma_group_dots(codes, packed):
+    """CPU reconstruction of a 128-thread CTA from the PTX lane tables.
+
+    Group is the batch dimension. Reconstruct the A, B and D registers
+    independently of the dense dot-product oracle. Only the 16x32 @ 32x8
+    integer operation itself uses a CPU matrix product.
+    """
+    m, groups, _ = codes.shape
+    n = len(packed)
+    warps = n // 8
+    lane = torch.arange(32)
+    r, c = lane // 4, lane % 4
+    # cp.async stores 16 bytes per lane, eight rows per iteration.
+    t = torch.arange(16*m)
+    staged = torch.empty(groups, m*16, 16, dtype=torch.int8)
+    staged[:, t ^ ((t // 16 % 2) * 4)] = codes.transpose(0, 1).reshape(groups, -1, 16)
+    weights = packed.view(torch.int32).view(warps, 8, groups, 8, 4).permute(2, 0, 1, 3, 4)
+    sums = codes.sum(-1, dtype=torch.int32).T
+    result = torch.empty(groups, m, n, dtype=torch.int32)
+    for base in range(0, m, 16):
+        token = base + r
+        token8 = torch.where(token + 8 < m, token + 8, token)
+        acc = torch.zeros(groups, warps, 16, 8, dtype=torch.int32)
+        for h in range(4):
+            words = weights[:, :, r, 4*(h % 2) + c]
+            signed = center4(words.long() >> (4*(h // 2)))
+            col = (4*h + c) ^ ((r % 2) * 4)
+            low = staged[:, 16*token + col]
+            high = staged[:, 16*token8 + col]
+            for start in (0, 8):
+                # a0,a1,a2,a3 = lower and upper tokens, then K+16.
+                a = torch.stack((low[..., start:start+8], high[..., start:start+8]), dim=2)
+                a = a.view(groups, 8, 4, 2, 2, 4).permute(0, 3, 1, 4, 2, 5).reshape(groups, 16, 32)
+                b = signed[..., start:start+8].reshape(groups, warps, 8, 4, 2, 4)
+                b = b.transpose(3, 4).reshape(groups, warps, 8, 32)
+                acc += a[:, None].int() @ b.int().transpose(-2, -1)
+        # A lane receives adjacent outputs for tokens r and r+8.
+        d = acc.view(groups, warps, 2, 8, 4, 2).permute(0, 1, 3, 4, 2, 5)
+        d = d.reshape(groups, warps, 32, 4)
+        for j in range(4):
+            row = token + (j // 2) * 8
+            keep = row < m
+            out = 8 * torch.arange(warps)[:, None] + 2*c[keep] + j % 2
+            result[:, row[keep], out] = d[:, :, keep, j] + 8 * sums[:, None, row[keep]]
+    return result
+
+
+def ordered_projection(dots, codes, scale, offset, act_scale):
+    """Two single-rounding FP32 FMAs per group, then scale and round to BF16."""
+    fma = ctypes.CDLL("ucrtbase").fmaf
+    fma.argtypes = [ctypes.c_float] * 3
+    fma.restype = ctypes.c_float
+    groups, m, n = dots.shape
+    sums = codes.sum(-1).tolist()
+    dots, scale, offset = dots.permute(1, 2, 0).tolist(), scale.tolist(), offset.tolist()
+    output = torch.empty(m, n)
+    for i in range(m):
+        for j in range(n):
+            acc = 0.
+            for g in range(groups):
+                x = fma(offset[j][g], sums[i][g], dots[i][j][g])
+                acc = fma(scale[j][g], x, acc)
+            output[i, j] = acc
+    return output, (output * act_scale.float()[:, None]).bfloat16()
+
+
 class Algebra(unittest.TestCase):
+    def test_centered_nibble_identity(self):
+        # Every combination of four nibbles exercises adjacent byte boundaries.
+        u = (torch.arange(65536)[:, None] >> (4 * torch.arange(4))) & 15
+        b = (u << (8 * torch.arange(4))).sum(1)
+        mixed = b | ((0x0f0f0f0f - b) << 4)
+        centered = center4(mixed).view(-1, 4).int()
+        self.assertTrue(torch.equal(centered, u - 8))
+        self.assertTrue(torch.equal(center4(mixed >> 4).view(-1, 4).int(), 7 - u))
+        a = torch.arange(-127, 128, dtype=torch.int32)
+        dot = centered[:16, :1] * a + 8 * a
+        self.assertTrue(torch.equal(dot, torch.arange(16)[:, None] * a))
+        STATS["centered_identity"] = dict(packed_quads=len(u), nibble_activation_pairs=dot.numel(),
+                                          mismatches=0)
+
+    def test_imma_m16n8k32_fragments(self):
+        gen = torch.Generator().manual_seed(16832)
+        counts = dict(group_int32=0, fp32=0, bf16=0)
+        for k in (4096, DIM, FFN):
+            n, groups = 32, k // 256
+            q = torch.randint(16, (n, groups, 256), dtype=torch.uint8, generator=gen)
+            x = torch.randint(-127, 128, (STAGE, groups, 256), dtype=torch.int8, generator=gen)
+            q[0].zero_()
+            q[1].fill_(15)
+            x[0].fill_(-127)
+            x[1].fill_(127)
+            packed = q[..., :128] | (q[..., 128:] << 4)
+            sc = (torch.rand(n, groups, generator=gen) * .125).half()
+            off = (torch.randn(n, groups, generator=gen) * 2 - 8).half()
+            act = torch.rand(STAGE, generator=gen).half()
+            # Independent uncentered per-token reference in native K order.
+            ref = torch.stack([(q.int() * row.int()).sum(-1, dtype=torch.int32).T for row in x], 1)
+            fp, bf = ordered_projection(ref, x, sc, off, act)
+            for m in (8, 12, 16, 24, 32):
+                d = imma_group_dots(x[:m], packed)
+                self.assertTrue(torch.equal(d, ref[:, :m]), (k, m))
+                actual, rounded = ordered_projection(d, x[:m], sc, off, act[:m])
+                self.assertTrue(torch.equal(actual.view(torch.int32), fp[:m].view(torch.int32)), (k, m))
+                self.assertTrue(torch.equal(rounded.view(torch.int16), bf[:m].view(torch.int16)), (k, m))
+                counts["group_int32"] += d.numel()
+                counts["fp32"] += actual.numel()
+                counts["bf16"] += rounded.numel()
+        STATS["cpu_imma_vs_serial"] = dict(k=[4096, DIM, FFN], m=[8, 12, 16, 24, 32],
+                                           elements=counts, bit_mismatches=0)
+
     def test_long_global_cpu_stripes(self):
         """Exercise repeated full stripes and a final staged row at 4K and 262K."""
         from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -516,34 +646,30 @@ class Algebra(unittest.TestCase):
                                              max_abs_diff=0., exact=True)
 
     def test_gemm_activation_pairs(self):
-        """Exercise the 8-lane integer butterfly and two-pass accumulator rotation."""
+        """Exercise the small DP4A kernels' 8-lane integer butterfly."""
         rng = torch.Generator().manual_seed(4096)
         lanes = torch.arange(8)
-        for m in NATIVE_M[1:]:
-            count = m // 2 if m > 8 else m
+        for m in (2, 4, 6):
             x = torch.randint(-127, 128, (m, 6, 256), generator=rng)
             w = torch.randint(0, 16, (6, 256), generator=rng)
             expected = (x * w).sum(-1)
             pairs = x.view(m, 3, 2, 16, 16)
-            history = [[] for _ in range(m // count)]
+            history = []
             for pair in range(3):
-                for base in range(0, m, count):
-                    acc = history.pop(0)
-                    for j in (0, 1):
-                        weights = w[2*pair+j].view(16, 16)
-                        products = pairs[base:base+count, pair, j] * weights
-                        d = products.view(count, 2, 8, 16).sum((1, 3))
-                        for stride in (4, 2, 1):
-                            for i in range(min(count, stride)):
-                                local = send = d[i]
-                                if i + stride < count:
-                                    other = d[i+stride]
-                                    send = torch.where((lanes & stride).bool(), local, other)
-                                    local = torch.where((lanes & stride).bool(), other, local)
-                                d[i] = local + send[lanes ^ stride]
-                        acc.append(d[0, :count].clone())
-                    history.append(acc)
-            self.assertTrue(torch.equal(torch.cat([torch.stack(x, 1) for x in history]), expected))
+                for j in (0, 1):
+                    weights = w[2*pair+j].view(16, 16)
+                    products = pairs[:, pair, j] * weights
+                    d = products.view(m, 2, 8, 16).sum((1, 3))
+                    for stride in (4, 2, 1):
+                        for i in range(min(m, stride)):
+                            local = send = d[i]
+                            if i + stride < m:
+                                other = d[i+stride]
+                                send = torch.where((lanes & stride).bool(), local, other)
+                                local = torch.where((lanes & stride).bool(), other, local)
+                            d[i] = local + send[lanes ^ stride]
+                    history.append(d[0, :m].clone())
+            self.assertTrue(torch.equal(torch.stack(history, 1), expected))
 
     def test_fp16_metadata_round_trip(self):
         gen = torch.Generator().manual_seed(6214)
@@ -575,8 +701,8 @@ class Algebra(unittest.TestCase):
                 self.fail(f"overwrite at {p}")
             if p and ring[(p-1) & 2047] != p-1:
                 self.fail(f"lost last token at {p}")
-            ring[WINDOW + (p & 15)] = p
-            ring[slot] = ring[WINDOW + (p & 15)]
+            ring[WINDOW + (p % STAGE)] = p
+            ring[slot] = ring[WINDOW + (p % STAGE)]
         p = torch.arange(262145)
         for d in range(STAGE):
             first = (p+d+1-WINDOW).clamp_min(0)
@@ -592,17 +718,17 @@ class Algebra(unittest.TestCase):
             for i in range(max(0, p-WINDOW), p):
                 ring[i & 2047] = i
             before = ring[:WINDOW]
-            order = rng.sample(range(16), 16)
-            parents = [-1]*16
-            for i in range(1, 16):
+            order = rng.sample(range(STAGE), STAGE)
+            parents = [-1]*STAGE
+            for i in range(1, STAGE):
                 parents[order[i]] = rng.choice(order[:i])
             bits, depths = tree_layout(parents)
             self.assertEqual(_validate_layout(bits, depths), tuple(bits))
-            for slot in range(16):
+            for slot in range(STAGE):
                 ring[WINDOW + slot] = -(1+slot)
                 self.assertEqual(before, ring[:WINDOW])
             for row, mask in enumerate(bits):
-                path = sorted((i for i in range(16) if mask >> i & 1), key=depths.__getitem__)
+                path = sorted((i for i in range(STAGE) if mask >> i & 1), key=depths.__getitem__)
                 self.assertEqual([depths[i] for i in path], list(range(depths[row]+1)))
                 expected = list(range(max(0, p+len(path)-WINDOW), p)) + [-(i+1) for i in path]
                 actual = [ring[t & 2047] for t in range(max(0, p+depths[row]+1-WINDOW), p)]
@@ -622,11 +748,11 @@ class Algebra(unittest.TestCase):
                     for t in range(base, min(p+len(path), base+width)):
                         ix = buf + t - base if t < p else stage + path[t-p]
                         self.assertEqual(tile[ix], t if t < p else -(path[t-p]+1))
-            word = sum(slot << (4*i) for i, slot in enumerate(order))
-            for n in range(17):
+            slots = bytes(order)
+            for n in range(STAGE + 1):
                 after = ring.copy()
                 for i in range(n):
-                    after[(p+i) & 2047] = ring[WINDOW + ((word >> (4*i)) & 15)]
+                    after[(p+i) & 2047] = ring[WINDOW + slots[i]]
                 want = (list(range(max(0, p-WINDOW), p)) + [-1-s for s in order[:n]])[-WINDOW:]
                 self.assertEqual([after[t & 2047] for t in range(max(0, p+n-WINDOW), p+n)], want)
                 self.assertEqual(ring[WINDOW:], after[WINDOW:])
@@ -648,12 +774,12 @@ class Algebra(unittest.TestCase):
                 if name.startswith(("lm_head.", "model.language_model.")):
                     start, end = desc["data_offsets"]
                     total += (end-start) * (2 if name.endswith("norm.weight") else 1)
-        for n, packed, budget in ((262144, 1090585600, 15.5), (524288, 2181104640, 16.6)):
+        for n, packed, budget in ((262144, 1090652160, 15.5), (524288, 2181171200, 16.6)):
             s = storage(n)
             self.assertEqual(s["model_bytes"], total)
-            self.assertEqual(s["swa_bytes"], 82427904)
+            self.assertEqual(s["swa_bytes"], 83066880)
             self.assertEqual(s["global_bytes"], packed)
-            self.assertEqual(s["kv_bytes"], 82427904 + packed)
+            self.assertEqual(s["kv_bytes"], 83066880 + packed)
             self.assertLess(s["persistent_bytes"]/GIB, budget)
             self.assertEqual(s["persistent_bytes"], total + s["kv_bytes"] + s["scratch_bytes"])
             STATS[str(n)] = {**s, "persistent_gib": s["persistent_bytes"]/GIB}
@@ -668,22 +794,135 @@ def controller(p=2047, taps=TAPS, save_logits=True):
     spec.max_seq_len, spec.supported_m = 2200, SUPPORTED_M
     spec._position, spec._pending, spec._pending_masks = p, 0, None
     spec.pos_buf = torch.tensor([p], dtype=torch.int32)
-    spec._tokens = torch.zeros(16, dtype=torch.int64)
-    spec._mask = torch.zeros(16, dtype=torch.uint16)
-    spec._depth = torch.zeros(16, dtype=torch.int32)
-    spec._logits = torch.zeros(16, 20)
+    spec._position_dirty = False
+    spec._tokens = torch.zeros(STAGE, dtype=torch.int64)
+    spec._mask = torch.zeros(STAGE, dtype=torch.int32)
+    spec._self_bits = mask_tensor(1 << i for i in range(STAGE))
+    spec._depth = torch.zeros(STAGE, dtype=torch.int32)
+    spec._logits = torch.zeros(STAGE, 20)
     spec.taps, spec.save_logits = taps, save_logits
     spec._tap_index = {i: k for k, i in enumerate(taps)}
-    spec._hidden = torch.zeros(16, len(taps), DIM, dtype=torch.bfloat16)
-    spec._ids = torch.arange(16)
-    spec.ring = (torch.arange(2064).view(1, 1, -1, 1),) * 2
-    spec.packed = (torch.arange(2216).view(1, 1, -1, 1),) * 4
+    spec._hidden = torch.zeros(STAGE, len(taps), DIM, dtype=torch.bfloat16)
+    spec._ids = torch.arange(STAGE)
+    spec.ring = tuple(torch.arange(WINDOW + STAGE).view(1, 1, -1, 1) for _ in range(2))
+    spec.packed = tuple(torch.arange(2200 + STAGE).view(1, 1, -1, 1) for _ in range(4))
     spec.graphs = {m: Mock() for m in SUPPORTED_M}
     spec._native_graphs = {}
     return spec
 
 
 class Controller(unittest.TestCase):
+    def test_mask_formats_and_high_bit_paths(self):
+        self.assertEqual(NATIVE_M, (1, 2, 4, 6, 8, 12, 16, 24, 32))
+        self.assertEqual(SUPPORTED_M, tuple(range(1, 33)))
+        for bad in (0, -1, 33):
+            with self.assertRaises(ValueError):
+                linear_layout(bad)
+        for parents in ([], [-1]*2, [-1, 2, 1], list(range(-1, 32))):
+            with self.assertRaises(ValueError):
+                tree_layout(parents)
+        for m in SUPPORTED_M:
+            # A reversed chain puts the root in bit 31 and reaches across
+            # the z-grid boundary in both query and staged-node indexing.
+            parents = [*range(1, m), -1]
+            masks, depths = tree_layout(parents)
+            self.assertEqual(masks[0], (1 << m) - 1)
+            self.assertEqual(masks[-1], 1 << (m - 1))
+            signed = mask_tensor(masks)
+            self.assertEqual(signed.dtype, torch.int32)
+            self.assertEqual(_validate_layout(signed.tolist(), depths), tuple(masks))
+            if m == 32:
+                self.assertEqual((signed[0].item(), signed[-1].item()), (-1, -(1 << 31)))
+            tokens, _, depth = runner.inputs(range(m), parents, "cpu")
+            spec = controller()
+            formats = [signed]
+            if m <= 16:
+                formats.append(torch.tensor(masks, dtype=torch.uint16))
+            else:
+                with self.assertRaises(ValueError):
+                    spec.verify_step(tokens, signed.to(torch.uint16), depth)
+            for bits in formats:
+                spec.verify_step(tokens, bits, depth)
+                self.assertEqual(spec._pending_masks, tuple(masks))
+                self.assertTrue(torch.equal(spec._mask[:m], signed))
+                with patch.object(cuda, "kv_commit_262k_b1") as host:
+                    spec.commit_tree(reversed(range(m)))
+                    self.assertEqual(host.call_args.args[-1], list(reversed(range(m))))
+            if m > 1:
+                with self.assertRaises(ValueError):
+                    spec.verify_step(tokens, signed ^ 1, depth)
+        STATS["mask_widths"] = dict(uint16=list(range(1, 17)), int32=list(SUPPORTED_M),
+                                     high_bit_root=True, mismatches=0)
+
+    def test_commit_tree_gpu(self):
+        """Exercise the real controller with an in-memory stand-in for the two launches."""
+        def commit(ring, packed, pos, slots, count, advance):
+            # The stand-in alone inspects CPU values. Cover both layouts,
+            # partial paths, a ring wrap, a short vector and an empty path.
+            p, n = int(pos.numpy()[0]), int(count.numpy().reshape(-1)[0])
+            cap = packed[0].size(2) - STAGE
+            if not 0 < n <= min(len(slots), STAGE) or not 0 <= p <= cap - n:
+                return
+            src = slots[:n].long()
+            if ((src < 0) | (src >= STAGE)).numpy().any():
+                return
+            dst = torch.arange(p, p + n)
+            for bank, index in ((ring, dst % WINDOW), (packed, dst)):
+                for t in bank:
+                    t.index_copy_(2, index, t[:, :, -STAGE:].index_select(2, src))
+            if advance:
+                pos.add_(n)
+
+        def no_read(*args, **kwargs):
+            raise AssertionError("commit performed host readback or path validation")
+
+        with patch.object(cuda, "kv_commit_262k_gpu_b1", side_effect=commit) as native:
+            for m in SUPPORTED_M:
+                spec = controller()
+                args = runner.inputs(range(m), [*range(1, m), -1], "cpu")
+                spec.verify_step(*args)
+                slots = torch.full((STAGE,), -1, dtype=torch.int32)
+                slots[:m] = torch.arange(m-1, -1, -1)
+                count = torch.tensor([m], dtype=torch.int32)
+                with patch.object(torch.Tensor, "item", no_read), patch.object(torch.Tensor, "tolist", no_read), \
+                        patch.object(spec, "_check_commit", no_read):
+                    spec.commit_tree_gpu(slots, count, host_count=m)
+                    self.assertEqual(spec.position, WINDOW - 1 + m)
+                self.assertEqual(spec.pos, spec.pos_buf.item())
+                self.assertTrue(native.call_args.args[-1])
+                self.assertEqual(native.call_args.args[3].data_ptr(), slots.data_ptr())
+                self.assertIs(native.call_args.args[4], count)
+                dst = torch.arange(WINDOW - 1, WINDOW - 1 + m)
+                for t in (*spec.ring, *spec.packed):
+                    stage = t.size(2) - STAGE
+                    self.assertTrue(torch.equal(t[0, 0, dst % stage, 0], stage + slots[:m].long()))
+                with self.assertRaises(RuntimeError):
+                    spec.commit_tree_gpu(slots, count)
+            spec = controller()
+            # Device-only commits can alternate with graph replays without
+            # consulting the Python position. Explicit host access resyncs it.
+            with patch.object(torch.Tensor, "item", no_read):
+                for n in (3, 0, 19):
+                    spec.verify_step(*args)
+                    with patch.object(torch.Tensor, "tolist", no_read):
+                        spec.commit_tree_gpu(slots[:n], count.new_tensor(n))
+                    self.assertTrue(spec._position_dirty)
+            self.assertEqual(spec.pos, 2047 + 22)
+            self.assertFalse(spec._position_dirty)
+            spec.verify_step(*args)
+            for s, c, h in ((slots.long(), count, None), (slots[::2], count, None),
+                            (slots, count.long(), None), (slots, slots, None), (slots, count, -1),
+                            (slots, count, 33), (slots[:2], count, 3), (slots, count, count)):
+                with self.assertRaises(ValueError):
+                    spec.commit_tree_gpu(s, c, h)
+            spec.max_seq_len = spec.pos
+            with self.assertRaises(ValueError):
+                spec.commit_tree_gpu(slots, count, 32)
+            spec.commit_tree_gpu(slots, count.new_zeros(1), 0)
+            self.assertFalse(spec._pending)
+        STATS["gpu_commit_controller"] = dict(backend="CPU simulation", m=list(SUPPORTED_M),
+                                              wrap=True, no_commit_readback=True, mismatches=0)
+
     def test_dflash2_taps_and_storage(self):
         self.assertEqual(TAPS, (17, 34, 51))
         self.assertEqual(DFLASH2_TAPS, (0, 12, 24, 36, 48))
@@ -700,7 +939,8 @@ class Controller(unittest.TestCase):
             self.assertEqual(default["kv_bytes"], five["kv_bytes"])
             for key in ("scratch_bytes", "persistent_bytes"):
                 self.assertEqual(five[key] - default[key], 2 * 2 * native_rows(m) * DIM)
-        self.assertEqual(storage(262144)["scratch_bytes"], 37319940)
+        self.assertEqual(storage(262144)["scratch_bytes"], 74640068)
+        self.assertEqual(storage(262144, rows=16)["scratch_bytes"], 37320036)
         STATS["dflash2_scratch_bytes"] = storage(262144, num_taps=5)["scratch_bytes"]
 
     def test_ids_only_and_trusted_commit(self):
@@ -719,7 +959,7 @@ class Controller(unittest.TestCase):
             slots = [1, 2, 0]
             spec.commit_tree(slots, check=False)
             self.assertIs(copy.call_args.args[-1], slots)
-            self.assertEqual(spec.pos, 2047 + 16 + len(slots))
+            self.assertEqual(spec.pos, 2047 + STAGE + len(slots))
             self.assertEqual(spec.pos_buf.item(), spec.pos)
             spec.verify_step(*tree)
             with self.assertRaises(ValueError):
@@ -862,7 +1102,7 @@ class Controller(unittest.TestCase):
 
     def test_full_capacity_staging_and_replacement(self):
         spec = controller(2199)
-        tree = runner.inputs(range(16), range(-1, 15), "cpu")
+        tree = runner.inputs(range(STAGE), range(-1, STAGE-1), "cpu")
         spec.verify_step(*tree)
         with self.assertRaises(ValueError):
             spec.commit_linear(2)
@@ -892,8 +1132,8 @@ class Controller(unittest.TestCase):
             spec.graphs[m].replay.assert_called_once_with()
             self.assertEqual((len(ids), len(h), len(spec.logits)), (m, m, m))
             n = native_rows(m)
-            self.assertEqual(spec._mask[:m].tolist(), linear_layout(m)[0])
-            self.assertEqual(spec._mask[m:n].tolist(), [1 << i for i in range(m, n)])
+            self.assertEqual(spec._mask[:m].view(torch.uint32).tolist(), linear_layout(m)[0])
+            self.assertEqual(spec._mask[m:n].view(torch.uint32).tolist(), [1 << i for i in range(m, n)])
             if n != m:
                 with self.assertRaises(ValueError):
                     spec.commit_tree([m])
@@ -911,14 +1151,14 @@ class Controller(unittest.TestCase):
             gate_up_proj=proj, down_proj=proj) for i in range(LAYERS)]
         ref._make_rope = lambda x: (x, x)
         empty = torch.empty
-        for cap in (262144, 524288):
+        for cap, size in ((262144, 16), (262144, 24), (262144, 32), (524288, 32)):
             with patch.object(torch, "empty", lambda shape, device, dtype:
                               empty(shape, dtype=dtype, device="meta")):
-                spec = MuseGlimmer262KSpecEngine(ref, cap)
+                spec = MuseGlimmer262KSpecEngine(ref, cap, supported_m=tuple(range(1, size + 1)))
             self.assertEqual(spec.kv_bytes, storage(cap)["kv_bytes"])
-            self.assertEqual(spec.scratch_bytes, storage(cap)["scratch_bytes"])
-            self.assertEqual(spec._kv[3][0].shape, (2, cap + 16, 64))
-            self.assertEqual(spec._kv[0][0].shape, (2, 2064, 128))
+            self.assertEqual(spec.scratch_bytes, storage(cap, rows=size)["scratch_bytes"])
+            self.assertEqual(spec._kv[3][0].shape, (2, cap + STAGE, 64))
+            self.assertEqual(spec._kv[0][0].shape, (2, WINDOW + STAGE, 128))
             self.assertIsNone(ref.layers[0].k_cache)
         for m in NATIVE_M:
             with patch.object(engine, "cuda") as ext:
@@ -955,10 +1195,10 @@ class Controller(unittest.TestCase):
                               empty(shape, dtype=dtype, device="meta")):
                 spec = MuseGlimmer262KSpecEngine(ref, cap, taps=taps, save_logits=False)
             self.assertEqual(spec.scratch_bytes, storage(cap, num_taps=len(taps))["scratch_bytes"])
-            self.assertEqual(spec._hidden.shape, (16, len(taps), DIM))
+            self.assertEqual(spec._hidden.shape, (STAGE, len(taps), DIM))
             self.assertEqual(spec._tap_index, {layer: k for k, layer in enumerate(taps)})
             with patch.object(engine, "cuda") as ext:
-                spec._launch(16)
+                spec._launch(STAGE)
                 self.assertIsNone(ext.softcap_argmax_m_b1.call_args.args[1])
                 for i, call in enumerate(ext.residual_norm_quant_m_b1.call_args_list[1::2]):
                     tap = call.args[-1]
@@ -979,7 +1219,7 @@ class Controller(unittest.TestCase):
 
         def warmup(m):
             for t in (*spec.ring, *spec.packed):
-                t[:, :, -16:].fill_(27)
+                t[:, :, -STAGE:].fill_(27)
             spec.logits.fill_(99)
             spec._hidden.fill_(88)
             spec._ids.fill_(77)
@@ -990,12 +1230,14 @@ class Controller(unittest.TestCase):
                 patch("torch.cuda.current_stream", return_value=Mock()), \
                 patch("torch.cuda.CUDAGraph", side_effect=Mock), \
                 patch("torch.cuda.graph", side_effect=lambda *a, **kw: nullcontext()):
-            spec.capture_graphs((3, 4, 6), positions=(0, 128, 2200))
+            spec.capture_graphs((3, 4, 6, 17, 24, 31, 32), positions=(0, 128, 2200))
             runs = spec._launch.call_count
-            spec.capture_graphs((3, 4, 6), positions=(13, 192, 2091))
+            spec.capture_graphs((3, 4, 6, 17, 24, 31, 32), positions=(13, 192, 2091))
             self.assertEqual(spec._launch.call_count, runs)
         self.assertIs(spec.graphs[3], spec.graphs[4])
-        self.assertEqual(len(spec._native_graphs), 2)
+        self.assertIs(spec.graphs[17], spec.graphs[24])
+        self.assertIs(spec.graphs[31], spec.graphs[32])
+        self.assertEqual(len(spec._native_graphs), 4)
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(state, saved)))
         self.assertEqual(spec._pending, 4)
 
@@ -1004,11 +1246,11 @@ class Runner(unittest.TestCase):
     @staticmethod
     def attention_controller():
         spec = controller()
-        spec._kv = [tuple(torch.empty(2, 2064, 128, dtype=torch.bfloat16) for _ in range(2)), None, None,
-                    tuple(torch.empty(2, 4112, width, dtype=dtype)
+        spec._kv = [tuple(torch.empty(2, WINDOW + STAGE, 128, dtype=torch.bfloat16) for _ in range(2)), None, None,
+                    tuple(torch.empty(2, 4096 + STAGE, width, dtype=dtype)
                           for width, dtype in ((64, torch.uint8), (8, torch.float16))*2)]
-        spec._act = (torch.empty(16*4096, dtype=torch.int8), torch.empty(16, dtype=torch.half),
-                     torch.empty(16*16, dtype=torch.int32))
+        spec._act = (torch.empty(STAGE*4096, dtype=torch.int8), torch.empty(STAGE, dtype=torch.half),
+                     torch.empty(STAGE*16, dtype=torch.int32))
         spec._arena = None
         return spec
 
@@ -1033,7 +1275,7 @@ class Runner(unittest.TestCase):
         with patch.object(cuda, "attention_swa_ring_tree_m_b1", model), \
                 patch.object(cuda, "attention_global_q4_tree_m_b1", model):
             reports = runner.attention_checks(spec)
-        self.assertEqual(len(reports), 6)
+        self.assertEqual(len(reports), 10)
         self.assertTrue(all(rec["passed"] for rec in reports), reports)
         STATS["cpu_bf16_attention_vs_sdpa"] = reports
 
@@ -1060,7 +1302,7 @@ class Runner(unittest.TestCase):
         with patch.object(cuda, "attention_swa_ring_tree_m_b1", masked), \
                 patch.object(cuda, "attention_global_q4_tree_m_b1", masked):
             reports = runner.attention_checks(spec)
-        self.assertEqual(len(reports), 6)
+        self.assertEqual(len(reports), 10)
         self.assertTrue(all(rec["passed"] for rec in reports), reports)
         self.assertFalse(torch.cuda.is_initialized())
 
@@ -1138,7 +1380,7 @@ class Runner(unittest.TestCase):
                 bank = (*pack_q4(k), *pack_q4(v))
                 k, v = fractional_q4_qdq(k, 32), fractional_q4_qdq(v, 32)
             else:
-                bank = tuple(F.pad(t[:, :p], (0,0,0,2064-p)) for t in (k,v))
+                bank = tuple(F.pad(t[:, :p], (0,0,0,WINDOW+STAGE-p)) for t in (k,v))
             layer.k_cache, layer.v_cache = k[None], v[None]
             x = random_tensor(1, n, DIM)
             theta = torch.randn(1, 1, n, 64, generator=g)

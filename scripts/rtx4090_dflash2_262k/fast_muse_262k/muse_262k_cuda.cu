@@ -40,20 +40,24 @@ struct Weights {
     const fp16* off;
 };
 
-constexpr int WINDOW = 2048, STAGE = 16, STRIDE = WINDOW + STAGE;
+constexpr int WINDOW = 2048, STAGE = 32, STRIDE = WINDOW + STAGE;
+constexpr int CANDIDATES = 16;  // per attention CTA
 constexpr int SPLITS = 128, GTILE = 32;
 constexpr int RESIDENT = HEAD / 16;  // one float4 per 16 dimensions and eight heads
 constexpr int MAX_CARRY_BYTES = 0;    // retained for the Python API
+constexpr int WIDE_GLOBAL_BYTES = 54272;
 struct Cache {
     bf *k, *v;                    // SWA only
     uint4 *kq, *km, *vq, *vm;     // global only, 4 code vectors and one meta vector
-    int cap;                      // confirmed capacity, physical pitch is cap + 16
+    int cap;                      // confirmed capacity, physical pitch is cap + STAGE
 };
 struct Path {
     const int* pos;
     const int* depth;
-    const uint16_t* mask;
+    const uint32_t* mask;
+    const uint16_t* legacy;
 };
+struct Slots { uint8_t node[STAGE]; };
 struct Attention {
     const bf *q, *og;
     Cache kv;
@@ -68,7 +72,8 @@ void head(cudaStream_t, int, const bf*, float*, int64_t*);
 
 void qkv(cudaStream_t, int, const bf*, const float*, const float*, Cache, bf*, bf*);
 cudaError_t attend(cudaStream_t, int, Attention, float*, bf*);
-void commit(cudaStream_t, Cache, const int*, uint64_t, int);
+void commit(cudaStream_t, Cache, const int*, Slots, int);
+void commit_gpu(cudaStream_t, Cache, int*, const int*, const int*, int, bool);
 void prefill_write(cudaStream_t, Cache, int, int, const bf*, const bf*);
 void gather(cudaStream_t, Cache, int, int, int, Path, int, bf*, bf*, int);
 
@@ -83,6 +88,8 @@ void gather(cudaStream_t, Cache, int, int, int, Path, int, bf*, bf*, int);
         case 8: F(8, __VA_ARGS__); break; \
         case 12: F(12, __VA_ARGS__); break; \
         case 16: F(16, __VA_ARGS__); break; \
+        case 24: F(24, __VA_ARGS__); break; \
+        case 32: F(32, __VA_ARGS__); break; \
     }
 
 template<int K>
@@ -424,8 +431,7 @@ static void launch_gemv(cudaStream_t stream, Quant a, Weights w, bf* y, int n) {
 // same activation vectors, so a warp needs only two distinct X lines per
 // candidate. Each lane issues exactly one 16-byte streaming load per group.
 // A butterfly both reduces the 8 partial dots and distributes the M outputs:
-// lane i finishes token i in each pass of up to eight tokens. This avoids M copies
-// of the group correction and keeps only ceil(M/8) ordered FP32 chains.
+// lane i finishes token i. Only M=2,4,6 use this path.
 template<int Count>
 __device__ __forceinline__ int distribute(int (&d)[8], int lane) {
     #pragma unroll
@@ -477,19 +483,17 @@ __device__ __forceinline__ void stage_pair(ActivationPair<M>& tile, int g,
 
 template<int J, int M>
 __device__ __forceinline__ float group_dot(uint4 w, int lane, float sc, float off,
-        const ActivationPair<M>& tile, int base, float acc) {
+        const ActivationPair<M>& tile, float acc) {
     constexpr unsigned mask = 0x0f0f0f0fu;
     uint4 lo = make_uint4(w.x & mask, w.y & mask, w.z & mask, w.w & mask);
     uint4 hi = make_uint4((w.x >> 4) & mask, (w.y >> 4) & mask,
                           (w.z >> 4) & mask, (w.w >> 4) & mask);
-    constexpr int Count = M > 8 ? M / 2 : M;
     int d[8] = {};
-    int m = base + lane;
-    int2 sums = tile.sums[m < M ? m : 0];
+    int2 sums = tile.sums[lane < M ? lane : 0];
     int sum = J ? sums.y : sums.x;
     #pragma unroll
-    for (int i = 0; i < Count; ++i) {
-        const uint4* x = tile.codes[base + i][J] + lane;
+    for (int i = 0; i < M; ++i) {
+        const uint4* x = tile.codes[i][J] + lane;
         uint4 a = x[0], b = x[8];
         int dot = dot4(lo.x, a.x, 0);
         dot = dot4(lo.y, a.y, dot);
@@ -500,7 +504,7 @@ __device__ __forceinline__ float group_dot(uint4 w, int lane, float sc, float of
         dot = dot4(hi.z, b.z, dot);
         d[i] = dot4(hi.w, b.w, dot);
     }
-    int result = distribute<Count>(d, lane);
+    int result = distribute<M>(d, lane);
     float corrected = fmaf(off, float(sum), float(result));
     return fmaf(sc, corrected, acc);
 }
@@ -511,12 +515,13 @@ __global__ __launch_bounds__(128, 8) void gemm_kernel(
         const int* __restrict__ ag, const uint4* __restrict__ q4,
         const __half2* __restrict__ scale, const __half2* __restrict__ offset,
         bf* __restrict__ y, int n) {
-    constexpr int G = K / 256, Count = M > 8 ? M / 2 : M;
+    static_assert(M == 2 || M == 4 || M == 6);
+    constexpr int G = K / 256;
     __shared__ ActivationPair<M> tiles[2];
     __shared__ float results[M][20];
     int lane = threadIdx.x & 7;
     int row = blockIdx.x * 16 + (threadIdx.x >> 3);
-    float acc[(M + 7) / 8] = {};
+    float acc = 0.f;
     stage_pair<K>(tiles[0], 0, codes, ag);
     #pragma unroll 1
     for (int g = 0; g < G; g += 2) {
@@ -530,30 +535,132 @@ __global__ __launch_bounds__(128, 8) void gemm_kernel(
         // Publish this pair and retire all reads of the previous one.
         __syncthreads();
         if (g + 2 < G) stage_pair<K>(tiles[buf ^ 1], g + 2, codes, ag);
-        // Split 12/16 into two equal passes over one pair of weight lines.
-        // Rotating the two accumulators avoids dynamic register indexing.
-        #pragma unroll 1
-        for (int base = 0; base < M; base += Count) {
-            float x = group_dot<0>(w0, lane, sc.x, off.x, tiles[buf], base, acc[0]);
-            x = group_dot<1>(w1, lane, sc.y, off.y, tiles[buf], base, x);
-            if constexpr (M > 8) {
-                acc[0] = acc[1];
-                acc[1] = x;
-            } else acc[0] = x;
-        }
+        acc = group_dot<0>(w0, lane, sc.x, off.x, tiles[buf], acc);
+        acc = group_dot<1>(w1, lane, sc.y, off.y, tiles[buf], acc);
     }
     // A stride of 20 maps the warp's 8 candidates x 4 rows to 32 banks.
-    #pragma unroll
-    for (int i = 0; i < (M + 7) / 8; ++i) {
-        int m = i * Count + lane;
-        if (lane < Count) results[m][threadIdx.x >> 3] = acc[i] * __half2float(a_sc[m]);
-    }
+    if (lane < M) results[lane][threadIdx.x >> 3] = acc * __half2float(a_sc[lane]);
     __syncthreads();
+    int m = threadIdx.x >> 4, r = threadIdx.x & 15;
+    if (m < M) y[m * n + blockIdx.x * 16 + r] = __float2bfloat16_rn(results[m][r]);
+}
+
+// A = 16 tokens, B = 8 output rows. This orientation bounds each lane
+// at two int4 and two float4 accumulators even for 32 tokens. All warps
+// share the same code tile. The xor places adjacent tokens in disjoint
+// sets of 16 banks for each eight-lane LDS.128 transaction.
+template<int M>
+struct ActivationGroup {
+    uint4 codes[M][16];
+    int sums[M];
+};
+
+template<int K, int M>
+__device__ __forceinline__ void stage_group(ActivationGroup<M>& tile, unsigned g,
+        const uint4* codes, const int* ag) {
+    unsigned t = threadIdx.x, col = t & 15;
+    unsigned start = (t >> 4) * (K / 16) + 16*g + col;
     #pragma unroll
-    for (int i = 0; i < M; i += 8) {
-        int m = i + (threadIdx.x >> 4), r = threadIdx.x & 15;
+    for (unsigned i = 0; i < M; i += 8) {
+        unsigned m = i + (t >> 4);
         if (i + 8 <= M || m < M)
-            y[m * n + blockIdx.x * 16 + r] = __float2bfloat16_rn(results[m][r]);
+            __pipeline_memcpy_async(&tile.codes[m][col ^ ((m & 1) << 2)],
+                                    codes + (start + i * (K / 16)), 16);
+    }
+    if (t < M) __pipeline_memcpy_async(&tile.sums[t], ag + (t * (K / 256) + g), 4);
+    __pipeline_commit();
+}
+
+__device__ __forceinline__ unsigned center4(unsigned w) {
+    // Each byte is at most 0x87 before the xor. No cross-byte carries.
+    return ((w & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ void imma32(int4& d, unsigned x0, unsigned x1,
+        unsigned x2, unsigned x3, unsigned w0, unsigned w1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
+        : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(w0), "r"(w1));
+}
+
+__device__ __forceinline__ float uncenter(int d, int sum, float sc, float off, float acc) {
+    int exact = d + 8 * sum;
+    return fmaf(sc, fmaf(off, float(sum), float(exact)), acc);
+}
+
+template<int K, int M>
+__global__ __launch_bounds__(128, 8) void imma_gemm_kernel(
+        const uint4* __restrict__ codes, const fp16* __restrict__ a_sc,
+        const int* __restrict__ ag, const uint4* __restrict__ q4,
+        const fp16* __restrict__ scale, const fp16* __restrict__ offset,
+        bf* __restrict__ y, int n) {
+    constexpr int G = K / 256, Passes = (M + 15) / 16;
+    __shared__ ActivationGroup<M> tiles[2];
+    int lane = threadIdx.x & 31, r = lane >> 2, c = lane & 3;
+    int first = blockIdx.x * 32 + (threadIdx.x >> 5) * 8;
+    // The public API also accepts odd multiples of 16 output rows.
+    // Tail warps participate in staging and barriers, but never store.
+    int row = first < n ? first : 0;
+    float4 acc[Passes] = {};
+    stage_group<K>(tiles[0], 0, codes, ag);
+    #pragma unroll 1
+    for (int g = 0; g < G; ++g) {
+        const uint4* src = q4 + ((row + r)*G + g)*8 + c;
+        uint4 w[2] = {stream_load(src), stream_load(src + 4)};
+        int j = (row + 2*c)*G + g;
+        float sc0 = float(scale[j]), sc1 = float(scale[j + G]);
+        float off0 = float(offset[j]), off1 = float(offset[j + G]);
+        int buf = g & 1;
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        if (g + 1 < G) stage_group<K>(tiles[buf ^ 1], g + 1, codes, ag);
+        const auto& tile = tiles[buf];
+        int4 d[Passes] = {};
+        // A common K permutation avoids a transpose. Four lanes each
+        // consume 16 contiguous bytes, in two k32 steps. The two loads
+        // cover [0,128) and the high nibbles encode [128,256).
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            int shift = (h >> 1) * 4;
+            uint4 v = w[h & 1];
+            unsigned b0 = center4(v.x >> shift), b1 = center4(v.y >> shift);
+            unsigned b2 = center4(v.z >> shift), b3 = center4(v.w >> shift);
+            int col = (4*h + c) ^ ((r & 1) << 2);
+            #pragma unroll
+            for (int i = 0; i < Passes; ++i) {
+                int m = 16*i + r;
+                uint4 a = tile.codes[m][col];
+                // Incomplete fragments duplicate a live row. Its extra
+                // results are independent and suppressed in the epilogue.
+                uint4 b = tile.codes[m + 8 < M ? m + 8 : m][col];
+                imma32(d[i], a.x, b.x, a.y, b.y, b0, b1);
+                imma32(d[i], a.z, b.z, a.w, b.w, b2, b3);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < Passes; ++i) {
+            int m = 16*i + r;
+            int a = tile.sums[m], b = tile.sums[m + 8 < M ? m + 8 : m];
+            acc[i].x = uncenter(d[i].x, a, sc0, off0, acc[i].x);
+            acc[i].y = uncenter(d[i].y, a, sc1, off1, acc[i].y);
+            if (16*i + 8 < M) {
+                acc[i].z = uncenter(d[i].z, b, sc0, off0, acc[i].z);
+                acc[i].w = uncenter(d[i].w, b, sc1, off1, acc[i].w);
+            }
+        }
+    }
+    if (first >= n) return;
+    #pragma unroll
+    for (int i = 0; i < Passes; ++i) {
+        int m = 16*i + r;
+        auto* dst = reinterpret_cast<__nv_bfloat162*>(y + m*n + first + 2*c);
+        float a = float(a_sc[m]);
+        *dst = __floats2bfloat162_rn(acc[i].x * a, acc[i].y * a);
+        if (m + 8 < M) {
+            float b = float(a_sc[m + 8]);
+            dst[4*n] = __floats2bfloat162_rn(acc[i].z * b, acc[i].w * b);
+        }
     }
 }
 
@@ -564,6 +671,10 @@ static void launch_gemm(cudaStream_t s, Quant a, Weights w, bf* y, int n) {
         if constexpr (K == Q) launch_gemv<Q, 8, 2>(s, a, w, y, n);
         else if (K == D && n == FF * 2) launch_gemv<D, 4, 1>(s, a, w, y, n);
         else launch_gemv<K, 8, 1>(s, a, w, y, n);
+    } else if constexpr (M >= 8) {
+        imma_gemm_kernel<K, M><<<(n + 31) / 32, 128, 0, s>>>(
+            reinterpret_cast<const uint4*>(a.codes), a.scale, a.ag,
+            reinterpret_cast<const uint4*>(w.q), w.sc, w.off, y, n);
     } else {
         gemm_kernel<K, M><<<n / 16, 128, 0, s>>>(
             reinterpret_cast<const uint4*>(a.codes), a.scale, a.ag,
@@ -697,15 +808,10 @@ void prefill_write(cudaStream_t s, Cache kv, int p, int n, const bf* k, const bf
     prefill_write_q4_kv_b1_kernel<<<dim3((n+3)/4, 2, 2), 128, 0, s>>>(kv, p, n, k, v);
 }
 
-// Each block owns one layer/head/bank. The two address ranges are disjoint,
-// including the full 16-slot commit across a wrap. Advance P on the same
-// stream in a subsequent op, so no block observes a partially advanced P.
-__global__ void kv_commit_262k_b1_kernel(Cache kv, const int* pos, uint64_t slots, int count) {
-    int t = threadIdx.x, dst = t >> 4, lane = t & 15;
-    if (dst >= count) return;
-    int src = int((slots >> (4 * dst)) & 15u);
-    int p = *pos;
-    if (unsigned(src) >= STAGE || unsigned(p) > unsigned(kv.cap - count)) return;
+// Each block owns one layer/head/bank. Confirmed and staged ranges
+// are disjoint even across a wrap and a full 32-slot commit.
+__device__ __forceinline__ void copy_slot(Cache kv, int p, int dst, int src) {
+    int lane = threadIdx.x & 15;
     int bank = blockIdx.x;
     bool value = blockIdx.y;
     if (bank < 39 * 2) {
@@ -723,14 +829,49 @@ __global__ void kv_commit_262k_b1_kernel(Cache kv, const int* pos, uint64_t slot
         }
     }
 }
-void commit(cudaStream_t s, Cache kv, const int* pos, uint64_t slots, int n) {
-    kv_commit_262k_b1_kernel<<<dim3(LAYERS*2, 2), 256, 0, s>>>(kv, pos, slots, n);
+__global__ void kv_commit_262k_b1_kernel(Cache kv, const int* pos,
+        const __grid_constant__ Slots slots, int count) {
+    int p = *pos, dst = threadIdx.x >> 4;
+    if (dst < count && p >= 0 && p <= kv.cap - count)
+        copy_slot(kv, p, dst, slots.node[dst]);
+}
+void commit(cudaStream_t s, Cache kv, const int* pos, Slots slots, int n) {
+    kv_commit_262k_b1_kernel<<<dim3(LAYERS*2, 2), n <= 16 ? 256 : 512, 0, s>>>(kv, pos, slots, n);
+}
+
+// The slot vector is a trusted path. Reject the entire operation on a
+// bounds error, including in the final warp that advances the position.
+__device__ __forceinline__ bool valid_commit(int p, int cap, const int* slots, int count, int size) {
+    if (count <= 0 || count > size || count > STAGE || p < 0 || p > cap - count) return false;
+    int t = threadIdx.x;
+    return !__syncthreads_or(t < count && unsigned(slots[t]) >= STAGE);
+}
+__global__ void kv_commit_262k_gpu_b1_kernel(Cache kv, const int* pos,
+        const int* slots, const int* count_ptr, int size) {
+    int p = *pos, count = *count_ptr, dst = threadIdx.x >> 4;
+    if (valid_commit(p, kv.cap, slots, count, size) && dst < count)
+        copy_slot(kv, p, dst, slots[dst]);
+}
+__global__ void advance_position_kernel(int* pos, int cap, const int* slots,
+        const int* count_ptr, int size) {
+    int p = *pos, count = *count_ptr;
+    if (valid_commit(p, cap, slots, count, size) && !threadIdx.x) *pos = p + count;
+}
+void commit_gpu(cudaStream_t s, Cache kv, int* pos, const int* slots,
+        const int* count, int size, bool advance) {
+    kv_commit_262k_gpu_b1_kernel<<<dim3(LAYERS*2, 2), 16*STAGE, 0, s>>>(kv, pos, slots, count, size);
+    // A separate same-stream launch orders the write after *every* bank.
+    if (advance) advance_position_kernel<<<1, 32, 0, s>>>(pos, kv.cap, slots, count, size);
+}
+
+__device__ __forceinline__ unsigned path_bits(Path path, int row) {
+    return path.legacy ? unsigned(path.legacy[row]) : path.mask[row];
 }
 
 __device__ __forceinline__ int path_slot(Path path, int m, int logical, int p, int count, int cap) {
     if (logical < p) return cap ? logical : (logical & 2047);
     int lane = threadIdx.x & 31;
-    bool member = lane < count && ((unsigned(path.mask[m]) >> lane) & 1u);
+    bool member = lane < count && ((path_bits(path, m) >> lane) & 1u);
     int depth = member ? path.depth[lane] : -1;
     unsigned selected = __ballot_sync(FULL, depth == logical - p);
     return selected ? (cap ? cap : WINDOW) + __ffs(selected) - 1 : -1;
@@ -766,16 +907,23 @@ void gather(cudaStream_t s, Cache kv, int start, int n, int p, Path path, int m,
 // ring slots [32*s,32*s+32). Committing an ancestor changes its source
 // address, never its MMA operand, reduction group or position in the merge.
 constexpr int SWA_SPLITS = WINDOW / TILE;
-static_assert(GTILE == 32 && TILE == 32 && STAGE == 16);
-template<bool Global>
+static_assert(GTILE == 32 && TILE == 32 && STAGE == 2 * CANDIDATES);
+template<bool Global, int MaxStage>
 struct Tile {
     static constexpr int Rows = Global ? GTILE : TILE;
     static constexpr int Staging = Global ? 2 * Rows : Rows;
     // A 16-byte skew gives each of the 8 rows of an LDSM its own four banks.
-    uint4 k[Staging + STAGE][17], v[Staging + STAGE][17];
-    int path[STAGE][STAGE];
+    uint4 k[Staging + MaxStage][17], v[Staging + MaxStage][17];
+    int path[CANDIDATES][MaxStage];
 };
-static_assert(sizeof(Tile<true>) == 44544 && sizeof(Tile<true>) <= 48 * 1024);
+static_assert(sizeof(Tile<true, 16>) == 44544 && sizeof(Tile<true, 32>) == WIDE_GLOBAL_BYTES);
+static_assert(sizeof(Tile<false, 16>) == 27136 && sizeof(Tile<false, 32>) == 36864);
+
+template<int MaxStage>
+__device__ __forceinline__ int candidate_index(int local) {
+    if constexpr (MaxStage == CANDIDATES) return local;
+    return local + blockIdx.z * CANDIDATES;
+}
 
 __device__ __forceinline__ uint4 unpack8(unsigned bits, float sc, float off) {
     uint4 out;
@@ -816,14 +964,16 @@ __device__ __forceinline__ void decode_group(uint4* dst, PackedGroup data, bool 
     }
 }
 
-template<bool Global>
-__device__ __forceinline__ void stage_nodes(Tile<Global>& tile, Attention a, int p, int m, int stage) {
+template<bool Global, int MaxStage>
+__device__ __forceinline__ void stage_nodes(Tile<Global, MaxStage>& tile, Attention a, int p, int m, int stage) {
     int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    // Initialize the depth -> physical slot map for arbitrary node order.
-    if (warp < m) {
-        if (lane < m) tile.path[warp][lane] = warp;
+    // Each CTA builds paths only for its queries. Any of the m nodes
+    // can be an ancestor, including a node in the other query half.
+    int candidate = candidate_index<MaxStage>(warp);
+    if (warp < CANDIDATES && candidate < m) {
+        if (lane < m) tile.path[warp][lane] = candidate;
         __syncwarp();
-        if (lane < m && (a.path.mask[warp] & (1u << lane))) {
+        if (lane < m && (path_bits(a.path, candidate) & (1u << lane))) {
             int d = a.path.depth[lane];
             if (unsigned(d) < unsigned(m)) tile.path[warp][d] = lane;
         }
@@ -849,7 +999,8 @@ __device__ __forceinline__ void stage_nodes(Tile<Global>& tile, Attention a, int
 
 // Eight producer warps decode one K/V tile. Publishing it also retires the
 // preceding buffer. Staged nodes have separate rows, including on the last tile.
-__device__ __forceinline__ void read_tile(Tile<true>& tile, Cache kv, int base, int p, int buf) {
+template<int MaxStage>
+__device__ __forceinline__ void read_tile(Tile<true, MaxStage>& tile, Cache kv, int base, int p, int buf) {
     // Materialize the producer index here so the K/V base pointers do
     // not stay live through both MMA loops at 1024 threads per block.
     unsigned t;
@@ -894,8 +1045,8 @@ __device__ __forceinline__ unsigned bf_pair(float x, float y) {
     return bits;
 }
 
-template<bool Global>
-__device__ __forceinline__ int tile_row(const Tile<Global>& tile, int j, int remaining,
+template<bool Global, int MaxStage>
+__device__ __forceinline__ int tile_row(const Tile<Global, MaxStage>& tile, int j, int remaining,
                                         int m, int depth, int buf) {
     int d = j - remaining;
     // At slot (p+d) mod WINDOW the old entry is p+d-WINDOW. It expires
@@ -904,7 +1055,7 @@ __device__ __forceinline__ int tile_row(const Tile<Global>& tile, int j, int rem
     if (unsigned(d) <= unsigned(depth)) return tile.Staging + tile.path[m][d];
     // Masked lanes still participate in both MMAs. Never feed stale NaNs
     // through a zero probability. The candidate is in this partial tile.
-    return j > remaining + depth ? tile.Staging + m : buf + j;
+    return j > remaining + depth ? tile.Staging + candidate_index<MaxStage>(m) : buf + j;
 }
 
 __device__ __forceinline__ float fast_exp2(float x) {
@@ -920,20 +1071,20 @@ struct Normalizer {
 // Each SWA warp owns all 16 query heads of one candidate and KV bank. Group g
 // produces rows g,g+8, with lane c computing token pairs 2c,2c+1.
 // Retain the SWA call signature. All four octets share one softmax.
-template<bool Global>
-__device__ __forceinline__ void consume_tile(const Tile<Global>& tile, const bf* query, int remaining,
+template<bool Global, int MaxStage>
+__device__ __forceinline__ void consume_tile(const Tile<Global, MaxStage>& tile, const bf* query, int remaining,
         int depth, Normalizer& norm, float4 (&)[RESIDENT], float4*, float* parts, int buf) {
     static_assert(!Global);
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 3, g = lane >> 2;
     int row0 = lane & 15;
     int row1 = row0 + 16;
     // The SWA tile can contain staged slots only if p mod WINDOW is in
-    // [base - 15, base + 31] mod WINDOW, including a wrap into split zero.
-    if (unsigned(TILE - 1 - remaining) % WINDOW < TILE + STAGE - 1) {
+    // [base - MaxStage + 1, base + 31] mod WINDOW, including a wrap into split zero.
+    if (unsigned(TILE - 1 - remaining) % WINDOW < TILE + MaxStage - 1) {
         row0 = tile_row<Global>(tile, row0, remaining, warp, depth, buf);
         row1 = tile_row<Global>(tile, row1, remaining, warp, depth, buf);
     } else row0 += buf;
-    constexpr int Groups = Tile<Global>::Rows / 8;
+    constexpr int Groups = Tile<Global, MaxStage>::Rows / 8;
     float4 score[Groups] = {};
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -1034,7 +1185,8 @@ __device__ __forceinline__ unsigned transpose_prob(float x, float y) {
     return b;
 }
 
-__device__ __forceinline__ void global_tile(const Tile<true>& tile, const bf* query,
+template<int MaxStage>
+__device__ __forceinline__ void global_tile(const Tile<true, MaxStage>& tile, const bf* query,
         int remaining, int depth, int buf, Normalizer& norm, float4 (&acc)[RESIDENT]) {
     int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     auto rows = [&](int row) {
@@ -1111,10 +1263,23 @@ __device__ __forceinline__ void global_tile(const Tile<true>& tile, const bf* qu
     }
 }
 
+template<int MaxStage>
+__device__ __forceinline__ Tile<true, MaxStage>& global_storage() {
+    if constexpr (MaxStage == CANDIDATES) {
+        __shared__ Tile<true, MaxStage> tile;
+        return tile;
+    } else {
+        extern __shared__ uint4 storage[];
+        return *reinterpret_cast<Tile<true, MaxStage>*>(storage);
+    }
+}
+
+template<int MaxStage>
 __global__ __launch_bounds__(1024) void attention_global_q4_tree_m_b1_kernel(
         Attention att, int m, float* __restrict__ partial) {
-    __shared__ Tile<true> tile;
-    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, candidate = warp >> 1;
+    auto& tile = global_storage<MaxStage>();
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int candidate = candidate_index<MaxStage>(warp >> 1);
     int p = *att.path.pos, bank = blockIdx.y, split = blockIdx.x;
     if (unsigned(p) > unsigned(att.kv.cap) || split * GTILE >= p + m) return;
     int depth = candidate < m ? min(m - 1, max(0, att.path.depth[candidate])) : -1;
@@ -1146,9 +1311,10 @@ __global__ __launch_bounds__(1024) void attention_global_q4_tree_m_b1_kernel(
     }
 }
 
+template<int MaxStage>
 __global__ __maxnreg__(80) void attention_swa_ring_tree_m_b1_kernel(
         Attention att, int m, float* __restrict__ partial) {
-    __shared__ Tile<false> tile;
+    __shared__ Tile<false, MaxStage> tile;
     int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     int p = *att.path.pos, bank = blockIdx.y, split = blockIdx.x, base = split * TILE;
     if (unsigned(p) > 1048576 || base >= p + m) return;
@@ -1162,10 +1328,11 @@ __global__ __maxnreg__(80) void attention_swa_ring_tree_m_b1_kernel(
         }
     }
     __syncthreads();
-    if (warp >= m) return;
-    int depth = min(m - 1, max(0, att.path.depth[warp]));
+    int candidate = candidate_index<MaxStage>(warp);
+    if (candidate >= m) return;
+    int depth = min(m - 1, max(0, att.path.depth[candidate]));
     if (base > p + depth) return;
-    int h = warp * 32 + bank * 16;
+    int h = candidate * 32 + bank * 16;
     float* out = partial + ((h + (lane >> 2)) * SWA_SPLITS + split) * PART;
     Normalizer norm{{-CUDART_INF_F, -CUDART_INF_F}, {}};
     float4 unused[RESIDENT];
@@ -1231,11 +1398,19 @@ __global__ void gated_quant_kernel(Attention att, const bf* output) {
 
 cudaError_t attend(cudaStream_t s, int m, Attention att, float* parts, bf* values) {
     int splits = att.kv.kq ? SPLITS : SWA_SPLITS;
-    if (att.kv.kq) {
+    if (att.kv.kq && m > CANDIDATES) {
+        constexpr int bytes = sizeof(Tile<true, STAGE>);
+        cudaError_t status = cudaFuncSetAttribute(attention_global_q4_tree_m_b1_kernel<STAGE>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (status != cudaSuccess) return status;
+        attention_global_q4_tree_m_b1_kernel<STAGE><<<dim3(SPLITS, 2, 2), 1024, bytes, s>>>(att, m, parts);
+    } else if (att.kv.kq) {
         int warps = m < 4 ? 8 : 2*m;  // at least one producer per Q4 group
-        attention_global_q4_tree_m_b1_kernel<<<dim3(SPLITS, 2), warps*32, MAX_CARRY_BYTES, s>>>(att, m, parts);
+        attention_global_q4_tree_m_b1_kernel<16><<<dim3(SPLITS, 2), warps*32, MAX_CARRY_BYTES, s>>>(att, m, parts);
+    } else if (m > CANDIDATES) {
+        attention_swa_ring_tree_m_b1_kernel<STAGE><<<dim3(SWA_SPLITS, 2, 2), 512, 0, s>>>(att, m, parts);
     } else {
-        attention_swa_ring_tree_m_b1_kernel<<<dim3(SWA_SPLITS, 2), (m < 4 ? 4 : m)*32, 0, s>>>(att, m, parts);
+        attention_swa_ring_tree_m_b1_kernel<16><<<dim3(SWA_SPLITS, 2), (m < 4 ? 4 : m)*32, 0, s>>>(att, m, parts);
     }
     merge_kernel<<<dim3(32, m), 128, 0, s>>>(parts, splits, att, values);
     gated_quant_kernel<<<m, 512, 0, s>>>(att, values);
@@ -1322,8 +1497,8 @@ using T = const at::Tensor&;
 using Optional = std::optional<at::Tensor>;
 
 int check_m(int64_t m) {
-    TORCH_CHECK(m == 1 || m == 2 || m == 4 || m == 6 || m == 8 || m == 12 || m == 16,
-                "supported candidate counts are 1, 2, 4, 6, 8, 12 and 16");
+    TORCH_CHECK(m == 1 || m == 2 || m == 4 || m == 6 || m == 8 || m == 12 ||
+                m == 16 || m == 24 || m == 32, "expected 1, 2, 4, 6, 8, 12, 16, 24 or 32 rows");
     return int(m);
 }
 
@@ -1364,6 +1539,18 @@ public:
     int* pos(T p) const {
         check(p, at::kInt, 1, 4);
         return p.data_ptr<int>();
+    }
+    Path path(T mask, T depth, int m) const {
+        check(depth, at::kInt, m, 4);
+        Path result{nullptr, depth.data_ptr<int>(), nullptr, nullptr};
+        if (mask.scalar_type() == at::kUInt16 && m <= 16) {
+            check(mask, at::kUInt16, m, 2);
+            result.legacy = mask.data_ptr<uint16_t>();
+        } else {
+            check(mask, at::kInt, m, 4);
+            result.mask = reinterpret_cast<const uint32_t*>(mask.data_ptr<int>());
+        }
+        return result;
     }
     Quant quant(T codes, T scale, T ag, int m, int k) const {
         check(codes, at::kChar, m * k, 16);
@@ -1422,7 +1609,7 @@ Cache bank_args(const Args& a, Bank bank, bool stack = false) {
     TORCH_CHECK(first.dim() == rank, "invalid cache rank");
     int64_t width = first.size(-2);
     TORCH_CHECK(global ? (width > STAGE && width <= 1048576 + STAGE) : width == STRIDE,
-                "cache pitch must include 16 staging slots");
+                "cache pitch must include 32 staging slots");
     for (int i = 0; i < int(bank.size()); ++i) {
         T t = bank[i];
         int cols = global ? ((i & 1) ? 8 : 64) : HEAD;
@@ -1460,30 +1647,48 @@ void attention_262k(T q, T og, Bank bank, T pos, T mask, T depth,
     int m = rows(q, Q);
     Cache c = bank_args(a, bank);
     TORCH_CHECK(bool(c.kq) == Global, "wrong attention cache layout");
-    a.check(mask, at::kUInt16, m, 2);
-    a.check(depth, at::kInt, m, 4);
     a.check(scratch, at::kFloat, m * 32 * (Global ? SPLITS : WINDOW / TILE) * PART, 16);
-    Path path{a.pos(pos), depth.data_ptr<int>(), mask.data_ptr<uint16_t>()};
+    Path path = a.path(mask, depth, m);
+    path.pos = a.pos(pos);
     Attention att{a.bf16(q, m * Q), a.bf16(og, m * Q), c, path, a.quant(codes, a_sc, ag, m, Q)};
     C10_CUDA_CHECK(attend(a.stream, m, att, a.f32(scratch, 1), a.bf16(values, m * Q)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void kv_commit_262k_b1(Bank ring, Bank packed, T pos, const std::vector<int>& slots) {
-    Args a(pos);
+Cache commit_banks(const Args& a, Bank ring, Bank packed) {
     Cache c = bank_args(a, packed, true), r = bank_args(a, ring, true);
-    TORCH_CHECK(c.kq && r.k && slots.size() <= STAGE && slots.size() <= size_t(c.cap),
-                "invalid KV commit");
+    TORCH_CHECK(c.kq && r.k, "invalid KV commit");
     c.k = r.k;
     c.v = r.v;
-    // The decoder already has the accepted path on the host. Passing 16
-    // nibbles by value avoids an allocation and pageable H2D copy per cycle.
-    uint64_t path = 0;
+    return c;
+}
+
+void kv_commit_262k_b1(Bank ring, Bank packed, T pos, const std::vector<int>& slots) {
+    Args a(pos);
+    Cache c = commit_banks(a, ring, packed);
+    TORCH_CHECK(slots.size() <= STAGE && slots.size() <= size_t(c.cap), "invalid KV commit");
+    // Pass 32 bytes by value without a device allocation or explicit copy.
+    Slots path{};
     for (size_t i = 0; i < slots.size(); ++i) {
         TORCH_CHECK(unsigned(slots[i]) < STAGE, "invalid accepted node");
-        path |= uint64_t(slots[i]) << (4*i);
+        path.node[i] = uint8_t(slots[i]);
     }
     if (!slots.empty()) commit(a.stream, c, a.pos(pos), path, int(slots.size()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void kv_commit_262k_gpu_b1(Bank ring, Bank packed, T pos, T slots, T count, bool advance) {
+    Args a(pos);
+    Cache c = commit_banks(a, ring, packed);
+    TORCH_CHECK(slots.dim() == 1 && slots.numel() <= STAGE && count.numel() == 1,
+                "expected <=32 slot indices and one count");
+    a.check(slots, at::kInt, slots.numel(), 4);
+    a.check(count, at::kInt, 1, 4);
+    int* p = a.pos(pos);
+    auto* src = slots.data_ptr<int>();
+    TORCH_CHECK(p != count.data_ptr<int>() && (uintptr_t(p) - uintptr_t(src)) >= slots.nbytes(),
+                "position must not alias GPU commit inputs");
+    commit_gpu(a.stream, c, p, src, count.data_ptr<int>(), int(slots.numel()), advance);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1512,12 +1717,10 @@ void gather_262k_b1(Bank bank, int start, int p, T k, T v, Optional mask, Option
     Path path{};
     int m = 0;
     if (mask && depth) {
-        m = check_m(mask->numel());
+        TORCH_CHECK(mask->numel() >= 1 && mask->numel() <= STAGE, "invalid path length");
+        m = int(mask->numel());
         TORCH_CHECK(row >= 0 && row < m, "invalid candidate index");
-        a.check(*mask, at::kUInt16, m, 2);
-        a.check(*depth, at::kInt, m, 4);
-        path.mask = mask->data_ptr<uint16_t>();
-        path.depth = depth->data_ptr<int>();
+        path = a.path(*mask, *depth, m);
     }
     TORCH_CHECK(start + n <= p + m, "invalid gather length");
     gather(a.stream, c, start, n, p, path, row, a.bf16(k, 1), a.bf16(v, 1), m);
@@ -1572,6 +1775,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("SPLITS") = SPLITS;
     m.attr("GTILE") = GTILE;
     m.attr("MAX_CARRY_BYTES") = MAX_CARRY_BYTES;
+    m.attr("WIDE_GLOBAL_BYTES") = WIDE_GLOBAL_BYTES;
+    m.attr("STAGE") = STAGE;
     m.attr("PART") = PART;
     m.attr("STRIDE") = STRIDE;
     m.def("w4a8_dp4a_gemm_m_b1", &w4a8_dp4a_gemm_m_b1, arg("codes"), arg("a_sc"), arg("ag"),
@@ -1585,6 +1790,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("attention_swa_ring_tree_m_b1", &attention_262k<false>);
     m.def("attention_global_q4_tree_m_b1", &attention_262k<true>);
     m.def("kv_commit_262k_b1", &kv_commit_262k_b1);
+    m.def("kv_commit_262k_gpu_b1", &kv_commit_262k_gpu_b1, arg("ring"), arg("packed"),
+          arg("pos_buf"), arg("slots_i32_gpu"), arg("count_i32_gpu"), arg("advance_pos"));
     m.def("prefill_write_q4_kv_b1", &prefill_write_q4_kv_b1);
     m.def("gather_262k_b1", &gather_262k_b1, arg("bank"), arg("start"), arg("pos"),
           arg("k_out"), arg("v_out"), arg("mask") = py::none(), arg("depth") = py::none(),

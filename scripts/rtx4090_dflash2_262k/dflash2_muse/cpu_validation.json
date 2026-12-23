@@ -1,0 +1,298 @@
+{
+  "gpu_tests_run": false,
+  "cuda_visible_devices": "-1",
+  "adaptive_graft_cases": 40,
+  "source_sha256": "0e2096fdf97478d053e7d9e6f735453840421e19c23f2ed3c1983e7fc031f6a1",
+  "binary_sha256": "c5d05360bffeaf1edf532e183f5647e1dba7073f1d998aa27df785fa9af7660b",
+  "tensors": 153,
+  "packed_matrices": 36,
+  "checkpoint_bytes": 1750399488,
+  "weights_bytes": 1750561792,
+  "ring_bytes": 41943040,
+  "scratch_bytes": 8431352,
+  "persistent_bytes": 1800936184,
+  "persistent_gib": 1.6772525236010551,
+  "hot_vocab_memory": {
+    "16": {
+      "packed_bytes": 54912,
+      "id_bytes": 128,
+      "persistent_bytes": 1800332408,
+      "persistent_with_graft_bytes": 1800332476
+    },
+    "32768": {
+      "packed_bytes": 112459776,
+      "id_bytes": 262144,
+      "persistent_bytes": 1912999288,
+      "persistent_with_graft_bytes": 1912999356
+    },
+    "65536": {
+      "packed_bytes": 224919552,
+      "id_bytes": 524288,
+      "persistent_bytes": 2025721208,
+      "persistent_with_graft_bytes": 2025721276
+    }
+  },
+  "verifier_native_widths": [
+    1,
+    2,
+    4,
+    6,
+    8,
+    12,
+    16,
+    24,
+    32
+  ],
+  "cpu_layout_gemm_vs_bf16_linear": {
+    "256": {
+      "max_abs": 0.0,
+      "relative_inf_norm": 0.0,
+      "max_relative_per_element": 0.0,
+      "pre_round_max_abs_vs_fp32": 1.1920928955078125e-07,
+      "rows": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ]
+    },
+    "768": {
+      "max_abs": 1.4901161193847656e-08,
+      "relative_inf_norm": 1.0479937542925825e-08,
+      "max_relative_per_element": 0.004464285913854837,
+      "pre_round_max_abs_vs_fp32": 3.725290298461914e-07,
+      "rows": [
+        17,
+        256,
+        2048
+      ]
+    },
+    "4096": {
+      "max_abs": 0.0,
+      "relative_inf_norm": 0.0,
+      "max_relative_per_element": 0.0,
+      "pre_round_max_abs_vs_fp32": 7.450580596923828e-07,
+      "rows": [
+        15
+      ]
+    },
+    "6656": {
+      "max_abs": 0.0,
+      "relative_inf_norm": 0.0,
+      "max_relative_per_element": 0.0,
+      "pre_round_max_abs_vs_fp32": 1.430511474609375e-06,
+      "rows": [
+        1,
+        15,
+        16,
+        32
+      ]
+    },
+    "19968": {
+      "max_abs": 0.0,
+      "relative_inf_norm": 0.0,
+      "max_relative_per_element": 0.0,
+      "pre_round_max_abs_vs_fp32": 3.814697265625e-06,
+      "rows": [
+        16
+      ]
+    },
+    "33280": {
+      "max_abs": 0.000244140625,
+      "relative_inf_norm": 4.438920454545455e-05,
+      "max_relative_per_element": 0.02010050229728222,
+      "pre_round_max_abs_vs_fp32": 6.198883056640625e-06,
+      "rows": [
+        16,
+        32,
+        33
+      ]
+    }
+  },
+  "cpu_synthetic_greedy": {
+    "budgets": 32,
+    "tokens_per_case": 38,
+    "mismatches": 0
+  },
+  "lattice_reference_cases": 384,
+  "cpu_selector_max_abs": 2.86102294921875e-05,
+  "draft_extension_calls": 78,
+  "cpu_tip_adaptive_greedy": {
+    "widths": [
+      32,
+      16,
+      16,
+      16
+    ],
+    "injections": [
+      [
+        32,
+        0
+      ],
+      [
+        16,
+        32
+      ],
+      [
+        16,
+        16
+      ],
+      [
+        16,
+        16
+      ]
+    ],
+    "generated_tokens": 81,
+    "mismatches": 0
+  },
+  "match_after_us_262144_prompt": {
+    "novel": {
+      "p50": 1.6,
+      "p90": 1.7,
+      "p99": 1.8
+    },
+    "history": {
+      "p50": 2.0,
+      "p90": 2.2,
+      "p99": 2.9
+    },
+    "self": {
+      "p50": 2.0,
+      "p90": 2.3,
+      "p99": 2.7
+    }
+  },
+  "cpu_split_attention_max_abs_vs_fp32_sdpa": {
+    "0": {
+      "before_bf16": 9.08970832824707e-07,
+      "after_bf16": 0.0009765028953552246
+    },
+    "17": {
+      "before_bf16": 6.854534149169922e-07,
+      "after_bf16": 0.0009720325469970703
+    },
+    "128": {
+      "before_bf16": 3.6135315895080566e-07,
+      "after_bf16": 0.00048761069774627686
+    },
+    "129": {
+      "before_bf16": 3.4831464290618896e-07,
+      "after_bf16": 0.0004826188087463379
+    },
+    "2047": {
+      "before_bf16": 9.12696123123169e-08,
+      "after_bf16": 0.00012132897973060608
+    },
+    "2048": {
+      "before_bf16": 9.220093488693237e-08,
+      "after_bf16": 0.00012201443314552307
+    },
+    "4096": {
+      "before_bf16": 9.778887033462524e-08,
+      "after_bf16": 0.0001220405101776123
+    },
+    "4111": {
+      "before_bf16": 1.1082738637924194e-07,
+      "after_bf16": 0.00012184306979179382
+    },
+    "262144": {
+      "before_bf16": 9.872019290924072e-08,
+      "after_bf16": 0.00012176111340522766
+    },
+    "524288": {
+      "before_bf16": 8.475035429000854e-08,
+      "after_bf16": 0.00012202933430671692
+    },
+    "1048560": {
+      "before_bf16": 9.569339454174042e-08,
+      "after_bf16": 0.00012136250734329224
+    }
+  },
+  "match_after_reference_queries": 6720,
+  "suffix_extend_match_us_262144_prompt": {
+    "novel_4": {
+      "p50": 1.5,
+      "p90": 1.8,
+      "p99": 2.2
+    },
+    "repeat_4": {
+      "p50": 1.1,
+      "p90": 1.2,
+      "p99": 2.5
+    },
+    "novel_8": {
+      "p50": 2.1,
+      "p90": 2.4,
+      "p99": 3.0
+    },
+    "repeat_8": {
+      "p50": 2.4,
+      "p90": 2.8,
+      "p99": 3.4
+    },
+    "novel_16": {
+      "p50": 2.9,
+      "p90": 3.2,
+      "p99": 4.8
+    },
+    "repeat_16": {
+      "p50": 3.2,
+      "p90": 3.5,
+      "p99": 3.9
+    }
+  },
+  "tip_graft_cases": 2574,
+  "tip_query_bytes": 136,
+  "tip_reply_bytes": 68,
+  "topk_vocab_sizes": [
+    16,
+    32,
+    240,
+    256,
+    272,
+    32768,
+    32784,
+    65536,
+    65552,
+    202032,
+    202048
+  ],
+  "accepted_slots_m32": [
+    0,
+    1,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "readback_bytes": 392,
+  "graft_upload_bytes": 68,
+  "tests": 25,
+  "torch_cuda_initialized": false,
+  "python": "C:\\Users\\adyba\\unsloth_studio\\Scripts\\python.exe",
+  "torch": "2.10.0+cu130",
+  "test_sha256": "3c56dc5b43c192d9b5aabad6a48e2e2e086ce1ddf288900c138d96783b36859f",
+  "engine_sha256": "e97cd72c415c29f44e223eec266bdf153c56cede10abd3d3f476d4bd4335e480"
+}

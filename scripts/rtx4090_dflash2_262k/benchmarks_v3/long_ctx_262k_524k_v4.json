@@ -1,0 +1,21 @@
+{
+  "needle_262k": {
+    "prompt_tokens": 261880,
+    "needle_pass": true,
+    "tok_per_s": 122.03,
+    "mean_emitted": 5.583,
+    "ms_per_cycle": 45.75,
+    "prefill_s": 1168.55,
+    "peak_vram_gib": 17.359,
+    "finish_reason": "eos",
+    "generated_tokens": 68
+  },
+  "residency_524k": {
+    "context_tokens": 524288,
+    "alloc_vram_gib": 17.261,
+    "reserved_vram_gib": 17.516,
+    "m16_cycle_p10_ms": 49.1,
+    "m16_cycle_p50_ms": 50.79,
+    "projected_tok_s_at_needle_emit": 113.7
+  }
+}

@@ -10,11 +10,13 @@ import hashlib
 import json
 import math
 import os
+import random
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -25,9 +27,8 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from dflash2_muse import DFlash2Engine, DFlash2SpeculativeDecoder, build_ext
+from dflash2_muse import DFlash2Engine, DFlash2SpeculativeDecoder, FastSuffixMatcher, build_ext
 from dflash2_muse import dflash2_engine as df
-from fast_muse_262k.layout import DFLASH2_TAPS, linear_layout, tree_layout
 
 BF, D, V, W = df.BF, df.D, df.VOCAB, df.WINDOW
 REPORT = {"gpu_tests_run": False, "cuda_visible_devices": os.environ["CUDA_VISIBLE_DEVICES"]}
@@ -54,15 +55,107 @@ def _matrices(weights):
         yield p + "mlp.down_proj", layer.down_proj
 
 
-def _cached_frontier(anchor, ids, scores, budget, tau, branch):
+def _tree_layout(parents):
+    """Independent verifier contract. Walk each path all the way back to the root."""
+    masks, depths = [], []
+    for row, parent in enumerate(parents):
+        bits = 1 << row
+        while parent >= 0:
+            assert parent < row and not bits & (1 << parent)
+            bits |= 1 << parent
+            parent = parents[parent]
+        masks.append(bits)
+        depths.append(bits.bit_count() - 1)
+    return masks, depths
+
+
+def _cpu_decoder(budget, dtype=df.INT, widths=df.NATIVE_M, **options):
+    target = object()
+    spec = SimpleNamespace(engine=target, taps=df.TAPS, supported_m=widths, save_logits=False,
+                           device=torch.device("cpu"), _mask=torch.empty(max(widths), dtype=dtype),
+                           capture_graphs=Mock())
+    draft = SimpleNamespace(target=target, buf=df._Scratch("cpu", 16), capture_graph=Mock())
+    return DFlash2SpeculativeDecoder(target, budget=budget, spec_engine=spec, draft_engine=draft, **options)
+
+
+def _match_packet(b, preds, taps, budget, max_emit=df.PATH):
+    """Host model of the path walk, with either full tap vectors or row labels."""
+    cur, path = 0, []
+    while len(path) < min(budget, max_emit, df.PATH):
+        path.append(cur)
+        child = next((i for i in range(1, budget) if b.parents[i] == cur and
+                      b.tokens[i] == preds[cur]), None)
+        if child is None:
+            break
+        cur = child
+    n = len(path)
+    b.count.fill_(n)
+    b.slots[:n] = torch.tensor(path)
+    b.emitted[:n] = preds[path]
+    b.anchor.copy_(preds[path[-1]])
+    b.start.copy_(b.context)
+    b.context.add_(n)
+    if taps.ndim == 3:
+        b.taps[:n].copy_(taps[path])
+    else:
+        b.taps[:n, 0, 0] = taps[path].bfloat16()
+    return b.packet
+
+
+def _tip_query(b, budget):
+    """CPU model of warp 0. An absent depth-15 node leaves the old spine unused."""
+    hits = sum(1 << j for j in range(budget) if b.depths[j] == 15)
+    node = (hits & -hits).bit_length() - 1
+    if node >= 0:
+        bits = int(b.masks_i32[node]) & 0xffffffff
+        for lane in range(32):
+            if bits >> lane & 1:
+                b.tip_query[int(b.depths[lane])] = b.tokens[lane]
+    gaps = torch.zeros(16)
+    gaps[:15] = b.values[:, 0] - b.values[:, 1]
+    for stride in (8, 4, 2, 1):
+        gaps = gaps + gaps[torch.arange(16) ^ stride]
+    b.tip_query.view(df.INT)[32] = node
+    b.tip_query.view(torch.float32)[33] = gaps[0] / 15
+
+
+def _tip_patch(b, node, budget):
+    """Model the in-place warp stores. The oracle walks parents independently."""
+    length = min(int(b.tip_len_gpu), 16, budget - 1 - node)
+    if length <= 0 or node < 15 or b.depths[node] != 15:
+        return
+    keep = budget - length
+    anc = int(b.masks_i32[node]) & 0xffffffff
+    for lane in range(keep, budget):
+        off = lane - keep
+        b.tokens[lane] = b.tip_tokens[off]
+        b.parents[lane] = node if not off else lane - 1
+        b.depths[lane] = 16 + off
+        mask = anc | ((0xffffffff << keep) & (0xffffffff >> (31 - lane)))
+        b.masks_i32[lane] = mask if lane < 31 else mask - (1 << 32)
+
+
+def _suffix_reference(hist, extra, limit, lo, hi):
+    tokens = hist + extra
+    for n in range(hi, lo - 1, -1):
+        for end in range(len(tokens) - 1, n - 1, -1):
+            if tokens[end - n:end] == tokens[-n:]:
+                return tokens[end:end + limit]
+    return []
+
+
+def _cached_frontier(anchor, ids, scores, budget, tau, branch, graft=(), max_graft=0):
     # Independent CPU model of the one-cached-candidate-per-parent device recurrence.
     probs = F.log_softmax(scores / tau, dim=-1).tolist()
     tokens, parents, depths, slots, path = [anchor], [-1], [0], [0], [0.]
     used, frontier, masks = [set()], {}, [1]
-    last = 0
-    for n in range(1, budget):
+    suffix = list(graft[:min(max_graft, 8, 15)]) if budget >= 20 else []
+    last = matched = tail = 0
+    cap = min(16, budget) if branch == 1 else budget
+    while len(tokens) < min(cap, budget - len(suffix) + matched):
+        n = len(tokens)
         for parent in {last, n - 1}:
-            if len(used[parent]) == branch:
+            if depths[parent] >= 15 or len(used[parent]) == branch:
                 frontier.pop(parent, None)
                 continue
             row = probs[depths[parent]][slots[parent]]
@@ -78,6 +171,22 @@ def _cached_frontier(anchor, ids, scores, budget, tau, branch):
         depths.append(depths[last] + 1)
         slots.append(choice)
         masks.append(masks[last] | (1 << n))
+        # Track overlaps incrementally, independently of the kernel's batched scan.
+        if matched < len(suffix) and last == tail and tokens[n] == suffix[matched]:
+            matched += 1
+            tail = n
+    for token in suffix[matched:]:
+        n = len(tokens)
+        tokens.append(token)
+        parents.append(tail)
+        depths.append(depths[tail] + 1)
+        masks.append(masks[tail] | (1 << n))
+        tail = n
+    for i in range(len(tokens), budget):
+        tokens.append(0)
+        parents.append(-1)
+        depths.append(0)
+        masks.append(1 << i)
     return tokens, parents, depths, masks
 
 
@@ -139,6 +248,9 @@ class Offline(unittest.TestCase):
         self.assertFalse(torch.cuda.is_initialized())
 
     def test_binary(self):
+        import dflash2_cuda as standalone
+        self.assertEqual(standalone._SuffixIndex([0] * 5).match(1), [0])
+        self.assertEqual(Path(standalone.__file__).resolve(), Path(df.cuda.__file__).resolve())
         receipt = json.loads((HERE / "build_validation.json").read_text())
         self.assertEqual(receipt["arch"], "sm_89")
         self.assertEqual(receipt["cuda_visible_devices"], "-1")
@@ -154,9 +266,10 @@ class Offline(unittest.TestCase):
         for name in build_ext.EXPORTS:
             self.assertTrue(callable(getattr(df.cuda, name)))
         self.assertEqual(receipt["kernels"], len(receipt["sass"]))
+        self.assertEqual(receipt["max_registers"], max(receipt["registers"].values()))
         self.assertEqual(receipt["compiler_warnings"] + receipt["compiler_errors"], 0)
         for name, item in receipt["sass"].items():
-            self.assertLessEqual(item["registers"], 80)
+            self.assertLessEqual(item["registers"], 64)
             for key in ("stack_bytes", "spill_loads_bytes", "spill_stores_bytes", "local_loads", "local_stores"):
                 self.assertEqual(item[key], 0)
         for pattern in ("w4a16_q4_gemm_kernelILi128", "w4a16_q4_gemm_kernelILi256",
@@ -167,13 +280,30 @@ class Offline(unittest.TestCase):
                 self.assertGreater(item["async_copies"], 0)
         selector, = (v for k, v in receipt["sass"].items() if "selector_lattice_tree_kernel" in k)
         self.assertGreater(selector["bf16_mma"], 0)
+        graft, = (v for k, v in receipt["sass"].items() if "apply_tip_graft_kernel" in k)
+        self.assertLessEqual(graft["registers"], 32)
+        self.assertEqual(graft["shared_bytes"], 0)
         # CPU rejection must happen before any device guard or stream lookup.
         host = torch.zeros(1)
         with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
             df.cuda.w4a16_q4_gemm(host, host, host, host, host)
+        for args in ({}, dict(vocab_size=16, hot_vocab_ids_opt=host)):
+            with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
+                df.cuda.topk16_vocab(host, host, host, host, **args)
+        for args in ({}, dict(budget=32, graft_tokens=host, graft_len_gpu=host, max_graft=8)):
+            with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
+                df.cuda.selector_lattice_tree(*([host] * 10), **args)
+        with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
+            df.cuda.match_and_gather_taps(*([host] * 11), budget=32)
+        with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
+            df.cuda.selector_lattice_tree(*([host] * 10), budget=32, tip_query=host)
+        with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
+            df.cuda.apply_tip_graft(*([host] * 6), 15, 32)
+        with self.assertRaisesRegex(RuntimeError, "expects CUDA"):
+            df.cuda.match_and_gather_taps(*([host] * 11), budget=32, max_emit=32)
 
     def test_checkpoint_and_memory(self):
-        self.assertEqual(df.TAPS, DFLASH2_TAPS)
+        self.assertEqual(df.TAPS, (0, 12, 24, 36, 48))
         path = df.DRAFT_DIR / "model.safetensors"
         w = df._load_weights(df.DRAFT_DIR, torch.device("cpu"))
         layout = df.checkpoint_layout()
@@ -208,7 +338,18 @@ class Offline(unittest.TestCase):
         total = weights + ring + scratch
         self.assertLessEqual(total / df.GIB, 1.72)
         self.assertLess(scratch + df.PREFILL_ROWS * 5 * D * 2, 32 << 20)
-        self.assertEqual(b.packet.numel() * b.packet.element_size(), 200)
+        self.assertEqual((df.BLOCK, df.STEPS, df.NODES, df.PATH), (16, 15, 32, 32))
+        self.assertEqual((b.packet.numel(), b.packet.nbytes), (49, 392))
+        self.assertEqual(b.taps.shape, (32, 5, D))
+        self.assertEqual((b.slots.numel(), b.emitted.numel(), b.count.numel()), (32, 32, 1))
+        self.assertEqual([t.data_ptr() - b.packet.data_ptr() for t in (b.emitted, b.slots, b.count)],
+                         [0, 256, 384])
+        self.assertIsNone(b.tip_query)
+        self.assertIsNone(b.tip_reply)
+        for field in (b.tokens, b.masks_i32, b.depths, b.parents):
+            self.assertEqual(tuple(field.shape), (32,))
+        self.assertEqual(b.masks_i32.dtype, torch.int32)
+        self.assertIsNone(b.graft_packet)
         for group in ((b.x, b.conv, b.dyn, b.qkv, b.attn, b.partial, b.h),
                       (b.x, b.conv, b.dyn, b.gu, b.act, b.h), (b.prefill_h, b.prefill_kv),
                       (b.logits, b.gate, b.topk, b.cand_ids, b.values, b.slots_h)):
@@ -218,6 +359,50 @@ class Offline(unittest.TestCase):
         REPORT.update(tensors=len(layout), packed_matrices=len(names), checkpoint_bytes=payload,
                       weights_bytes=weights, ring_bytes=ring, scratch_bytes=scratch,
                       persistent_bytes=total, persistent_gib=total / df.GIB)
+        draft = object.__new__(DFlash2Engine)
+        draft.buf, draft.weight_bytes, draft.kv_bytes = b, weights, ring
+        draft.hot_head = draft.hot_vocab_ids = None
+        self.assertEqual(draft.persistent_bytes, total)
+        REPORT["hot_vocab_memory"] = {}
+        # Expanded rows keep the source small. The actual packed slices and
+        # mapping are materialized on CPU, with the same shapes as the device.
+        row = torch.arange(V)[:, None]
+        head = df.Q4(row.byte().expand(V, D // 2), (row % 1024).half().expand(V, 26),
+                     (row % 127).half().expand(V, 26))
+        self.assertIs(df._draft_head(head, None)[0], head)
+        for size in (16, 32768, 65536):
+            source_ids = torch.arange(V - 1, -1, -1)[:2 * size:2]
+            draft.hot_head, draft.hot_vocab_ids = df._draft_head(head, source_ids)
+            self.assertTrue(draft.hot_vocab_ids.is_contiguous())
+            self.assertNotEqual(draft.hot_vocab_ids.data_ptr(), source_ids.data_ptr())
+            for original, compact in zip(head, draft.hot_head):
+                self.assertTrue(compact.is_contiguous())
+                self.assertTrue(torch.equal(compact[:, 0], original[source_ids, 0]))
+                self.assertTrue(torch.equal(compact[:, -1], original[source_ids, -1]))
+            source_ids[0] = 0
+            self.assertEqual(int(draft.hot_vocab_ids[0]), V - 1)
+            draft.buf = small = df._Scratch("cpu", size)
+            self.assertEqual(small.logits.shape, (15, size))
+            self.assertTrue(small.logits.is_contiguous())
+            self.assertEqual(small.partial.numel(), df.cuda.ATTN_PARTIAL_FLOATS)
+            self.assertEqual(small.prefill_kv.shape, (256, 2048))
+            packed = size * (D // 2 + 4 * (D // 256))
+            self.assertEqual(draft.hot_head_bytes, packed)
+            self.assertEqual(draft.hot_vocab_bytes, packed + size * 8)
+            expected = weights + ring + small.nbytes + packed + size * 8
+            self.assertEqual(draft.persistent_bytes, expected)
+            small.enable_graft()
+            tokens_ptr = small.graft_tokens.data_ptr()
+            small.enable_graft()
+            self.assertEqual(small.graft_tokens.data_ptr(), tokens_ptr)
+            self.assertEqual(draft.persistent_bytes, expected + 68)
+            REPORT["hot_vocab_memory"][size] = dict(packed_bytes=packed, id_bytes=size * 8,
+                persistent_bytes=expected, persistent_with_graft_bytes=draft.persistent_bytes)
+        for bad in (torch.arange(16).int(), torch.arange(16).view(1, -1), torch.arange(0),
+                    torch.arange(17), torch.arange(16) - 1, torch.arange(16) + V - 15,
+                    torch.zeros(16, dtype=torch.long), torch.arange(V + 16)):
+            with self.assertRaises(ValueError):
+                df._draft_head(head, bad)
 
     def test_gemm_layout_and_rounding(self):
         dequant = _reference("verify_dflash2_acceptance.py", "dequant_hf_q4_bf16")
@@ -233,7 +418,7 @@ class Offline(unittest.TestCase):
                 self.assertEqual(((32 * r + vector) ^ (r & 1)) ^ (r & 1), 32 * r + vector)
         errors = {}
         for k, rows in ((256, range(1, 17)), (768, (17, 256, 2048)), (4096, (15,)),
-                        (6656, (1, 15, 16)), (19968, (16,)), (33280, (16, 33))):
+                        (6656, (1, 15, 16, 32)), (19968, (16,)), (33280, (16, 32, 33))):
             n = 16 if k < 4096 else 32
             raw = torch.randint(256, (n, k // 2), dtype=torch.uint8)
             scale = torch.empty(n, k // 256).uniform_(.0001, .003).half()
@@ -369,8 +554,15 @@ class Offline(unittest.TestCase):
 
 
     def test_topk_shards(self):
+        widths = (16, 32, 240, 256, 272, 32768, 32784, 65536, 65552, V - 16, V)
+        for vocab in widths:
+            with self.subTest(vocab=vocab):
+                self._check_topk(vocab)
+        REPORT["topk_vocab_sizes"] = widths
+
+    def _check_topk(self, vocab):
         # Include ties at the cutoff, across shards and between signed zeros.
-        logits = torch.randn(15, V).bfloat16()
+        logits = torch.randn(15, vocab).bfloat16()
         logits[0].zero_()
         logits[0, ::2] = -0.
         logits[1, ::4096] = math.inf
@@ -380,12 +572,13 @@ class Offline(unittest.TestCase):
         raw = logits.view(torch.int16).int() & 65535
         raw[logits == 0] = 0
         rank = torch.where(raw & 32768 != 0, raw ^ 65535, raw ^ 32768).long()
-        shard = V // 16
+        shard = vocab // 16
         keys = (rank.view(15, 16, shard) << 16) | (65535 - torch.arange(shard))
         # Warp-local top 16 is sufficient because a worse entry already
         # has at least 16 strictly better keys in the same warp.
-        padded = F.pad(keys, (0, 512 * 25 - shard))
-        per_warp = padded.view(15, 16, 25, 16, 32).transpose(2, 3).flatten(3).topk(16).values
+        items_per_lane = 4 if vocab <= 32768 else (8 if vocab <= 65536 else 25)
+        padded = F.pad(keys, (0, 512 * items_per_lane - shard))
+        per_warp = padded.view(15, 16, items_per_lane, 16, 32).transpose(2, 3).flatten(3).topk(16).values
         winners = per_warp.flatten(2).topk(16).values.flatten(1)
         stage2 = (winners & 0xffff0000) | (65535 - torch.arange(256))
         items = stage2.topk(16).indices
@@ -394,6 +587,10 @@ class Offline(unittest.TestCase):
         self.assertTrue(torch.equal(stable, tokens))
         self.assertTrue(torch.equal(logits.gather(1, tokens).float(), logits.float().topk(16).values))
         self.assertTrue(torch.equal(tokens[3], logits[3].float().topk(16).indices))
+        hot_ids = torch.randperm(V)[:vocab]
+        self.assertTrue(torch.equal(hot_ids[tokens], hot_ids[stable]))
+        self.assertTrue(torch.equal(hot_ids[tokens[0]], hot_ids[:16]))
+        self.assertEqual(int(hot_ids[tokens[4, 0]]), int(hot_ids[-1]))
 
     def test_lattice_and_masks(self):
         reference = _reference("test_lattice_tree.py", "build_best_first_tree")
@@ -422,28 +619,306 @@ class Offline(unittest.TestCase):
                 modeled += low[:, :, channels] @ right
             modeled += unary
             max_score_error = max(max_score_error, (scores - modeled).abs().max().item())
-            for budget in range(1, 17):
+            for budget in range(1, 33):
                 for tau, branch in ((2., 8), (2., 4), (1., 1), (5., 16)):
                     args = anchor, ids, scores, budget, tau, branch
                     expected = reference(*args)
                     toks, parents, depths, masks = _cached_frontier(anchor, ids, modeled, budget, tau, branch)
-                    self.assertEqual((toks, parents, depths), expected)
-                    self.assertEqual((masks, depths), tree_layout(parents))
+                    length = len(expected[0])
+                    self.assertEqual((toks[:length], parents[:length], depths[:length]), expected)
+                    self.assertEqual((masks, depths), _tree_layout(parents))
+                    self.assertLessEqual(max(depths), 15)
+                    self.assertEqual(len(toks), budget)
+                    self.assertEqual(len({(p, t) for p, t in zip(parents[1:], toks[1:]) if p >= 0}),
+                                     length - 1)
+                    signed = torch.tensor(masks, dtype=torch.int64).int()
+                    self.assertEqual((signed.long() & 0xffffffff).tolist(), masks)
+                    if budget == 32:
+                        self.assertLess(int(signed[31]), 0)
+                    if budget <= 16:
+                        self.assertEqual(signed.to(torch.uint16).tolist(), masks)
                     if branch == 1:
-                        self.assertEqual((masks, depths), linear_layout(budget))
+                        self.assertEqual(masks[:length], [(2 << j) - 1 for j in range(length)])
+                        self.assertEqual(parents[length:], [-1] * (budget - length))
                         prev, path = 0, [anchor]
-                        for e in range(budget - 1):
+                        for e in range(length - 1):
                             prev = int(scores[e, prev].argmax())
                             path.append(ids[e][prev])
-                        self.assertEqual(path, toks)
+                        self.assertEqual(path, toks[:length])
+                    else:
+                        self.assertEqual(length, budget)
                     count += 1
         self.assertEqual(df._policy(16, 2., 8, False), (16, 2., 8, False))
-        for args in ((0, 2, 8), (17, 2, 8), (8, 0., 8), (8, float("nan"), 8), (16, 2., 17)):
+        self.assertEqual(df._policy(32, 2., 8, False), (32, 2., 8, False))
+        for args in ((0, 2, 8), (33, 2, 8), (8, 0., 8), (8, float("nan"), 8), (16, 2., 17)):
             with self.assertRaises(ValueError):
                 df._policy(*args, False)
         REPORT["lattice_reference_cases"] = count
         self.assertLess(max_score_error, 1.e-4)
         REPORT["cpu_selector_max_abs"] = max_score_error
+
+    def test_adaptive_graft(self):
+        # Two long spines. Parent 16 and its descendants must win in the
+        # upper half-warp after the first chain has exhausted all 15 edges.
+        ids = (torch.arange(240).view(15, 16) + 1000).tolist()
+        scores = torch.full((15, 16, 16), -100.)
+        scores[:, :, 0] = 0.
+        scores[0, :, 1] = -1.
+        scores[1, 1, 0], scores[1, 1, 1] = -100., 0.
+        first = [row[0] for row in ids[:8]]
+        other = [ids[0][1], ids[1][1], *first[2:]]
+        novel = list(range(30000, 30008))
+        cases = 0
+        for budget in (16, 19, 20, 24, 32):
+            args = 42, ids, scores, budget, 1., 8
+            pure = _cached_frontier(*args)
+            self.assertEqual(max(pure[2]), 15)
+            if budget >= 20:
+                self.assertEqual(pure[1][16:19], [0, 16, 17])
+            for graft, limit in (([], 8), (novel, 0), (novel, 8), (first, 8),
+                                 (first[:3] + novel[:5], 8), (other, 7), (novel, 4),
+                                 ([other[0], first[1], *novel[:4]], 6)):
+                cases += 1
+                got = _cached_frontier(*args, graft, limit)
+                tokens, parents, depths, masks = got
+                self.assertEqual((masks, depths), _tree_layout(parents))
+                self.assertLessEqual(max(depths), 15)
+                self.assertEqual(len(set(zip(parents, tokens))), budget)
+                self.assertTrue(masks[-1] & (1 << (budget - 1)))
+                suffix = graft[:limit] if budget >= 20 else []
+                # Independent oracle: retain the longest pure prefix for which
+                # the remaining suffix still fits. Count only same-parent hits.
+                tail, overlap = 0, 0
+                for i, token in enumerate(suffix):
+                    hit = next((j for j in range(budget) if pure[0][j] == token
+                                and pure[1][j] == tail), None)
+                    if hit is None or hit + len(suffix) - i > budget:
+                        break
+                    tail, overlap = hit, i + 1
+                keep = budget - len(suffix) + overlap
+                for actual, base in zip(got, pure):
+                    self.assertEqual(actual[:keep], base[:keep])
+                self.assertEqual(tokens[keep:], suffix[overlap:])
+                if keep < budget:
+                    self.assertEqual(parents[keep:], [tail, *range(keep, budget - 1)])
+                    self.assertEqual(depths[-1], len(suffix))
+                if budget == 24 and graft == other:
+                    self.assertEqual(got, pure)  # each hit exposes the next one
+                if budget == 32 and suffix == novel:
+                    self.assertEqual(masks[-1], 0xff000001)
+                    self.assertEqual(parents[-1], 30)
+        _, parents, depths, masks = _cached_frontier(42, ids, scores, 32, 1., 1, novel, 8)
+        self.assertEqual(depths, list(range(16)) + list(range(1, 9)) + [0] * 8)
+        self.assertEqual(parents[24:], [-1] * 8)
+        self.assertEqual(masks[31], 1 << 31)
+        REPORT["adaptive_graft_cases"] = cases
+
+    def test_tip_query_and_graft(self):
+        dec = _cpu_decoder(32, use_tip_graft=True)
+        b = dec.draft_engine.buf
+        addresses = (b.tip_query.data_ptr(), b.tip_reply.data_ptr())
+        b.enable_tip()
+        self.assertEqual(addresses, (b.tip_query.data_ptr(), b.tip_reply.data_ptr()))
+        self.assertEqual((b.tip_query.nbytes, b.tip_reply.nbytes), (136, 68))
+        self.assertEqual((dec._tip_host.nbytes, dec._tip_reply.nbytes), (136, 68))
+        rng = random.Random(1531)
+        trials = 0
+        for budget in range(20, 33):
+            for node in range(15, budget):
+                # Include off-spine ancestors, a competing depth-15 leaf and
+                # the case where the first depth-15 node has no slots left.
+                path = [0, *sorted(rng.sample(range(1, node), 14)), node]
+                parents = [-1] + [0] * 31
+                for parent, child in zip(path, path[1:]):
+                    parents[child] = parent
+                if node + 1 < 32:
+                    parents[node + 1] = path[-2]
+                masks, depths = _tree_layout(parents)
+                b.tokens.copy_(torch.arange(32) + 100000)
+                b.parents.copy_(torch.tensor(parents))
+                b.depths.copy_(torch.tensor(depths))
+                b.masks_i32.copy_(torch.tensor(masks, dtype=df.LONG).int())
+                b.values.copy_((torch.randint(-128, 128, (15, 16)) / 8.).sort(descending=True).values)
+                _tip_query(b, budget)
+                dec._tip_host.copy_(b.tip_query)
+                self.assertEqual(int(dec._tip_node[0]), node)
+                self.assertEqual(float(dec._tip_gap[0]), float((b.values[:, 0] - b.values[:, 1]).mean()))
+                walk, cur = [], node
+                while cur >= 0:
+                    walk.append(int(b.tokens[cur]))
+                    cur = parents[cur]
+                self.assertEqual(dec._tip_host[:16].tolist(), walk[::-1])
+                self.assertEqual(dec._tip_spine.tolist(), walk[-2::-1])
+                fields = b.tokens, b.parents, b.depths, b.masks_i32
+                original = tuple(x.clone() for x in fields)
+                b.tip_tokens.copy_(torch.arange(16) + 170000)
+                for requested in (*range(17), 21):
+                    for t, old in zip(fields, original):
+                        t.copy_(old)
+                    b.tip_len_gpu.fill_(requested)
+                    _tip_patch(b, node, budget)
+                    length = min(16, requested, budget - node - 1)
+                    keep = budget - length
+                    for t, old in zip(fields, original):
+                        self.assertTrue(torch.equal(t[:keep], old[:keep]))
+                        self.assertTrue(torch.equal(t[budget:], old[budget:]))
+                    got_parents = b.parents[:budget].tolist()
+                    self.assertTrue(all(p < i for i, p in enumerate(got_parents)))
+                    pairs = list(zip(got_parents, b.tokens[:budget].tolist()))
+                    self.assertEqual(len(set(pairs)), budget)
+                    masks, depths = _tree_layout(got_parents)
+                    self.assertEqual((b.masks_i32[:budget].long() & 0xffffffff).tolist(), masks)
+                    self.assertEqual(b.depths[:budget].tolist(), depths)
+                    if length:
+                        self.assertEqual(got_parents[keep:], [node, *range(keep, budget - 1)])
+                        self.assertEqual(b.tokens[keep:budget].tolist(), b.tip_tokens[:length].tolist())
+                        self.assertEqual(depths[keep:], list(range(16, 16 + length)))
+                    if budget == 32:
+                        self.assertLess(int(b.masks_i32[31]), 0)
+                        if length == 16:
+                            self.assertEqual((int(b.masks_i32[31]), depths[-1]), (-1, 31))
+                    trials += 1
+        # Out-of-budget hits and a stale spine must be ignored on a miss.
+        b.depths.zero_()
+        b.depths[25] = 15
+        _tip_query(b, 24)
+        self.assertEqual(int(b.tip_query.view(df.INT)[32]), -1)
+        REPORT.update(tip_graft_cases=trials, tip_query_bytes=b.tip_query.nbytes,
+                      tip_reply_bytes=b.tip_reply.nbytes)
+
+    def test_suffix_matcher(self):
+        # Prefer the six-token context to a newer five- or four-token match.
+        prefix = [0, 1, 2, 3, 4, 5, 70, 71, 72, 73, 74, 75, 76, 77,
+                  9, 1, 2, 3, 4, 5, 80, 81, 8, 7, 2, 3, 4, 5, 90, 91]
+        matcher = FastSuffixMatcher(torch.tensor([prefix]), 8)
+        self.assertEqual(matcher.match(), [])
+        matcher.extend([0, 1, 2, 3, 4, 5])
+        self.assertEqual(matcher.match(), list(range(70, 78)))
+        matcher.extend([99, 6, 1, 2, 3, 4, 5])
+        self.assertEqual(matcher.match()[0], 99)
+        self.assertEqual(FastSuffixMatcher(prefix + [6, 1, 2, 3, 4, 5], 2).match(), [80, 81])
+        self.assertEqual(FastSuffixMatcher(prefix + [6, 0, 2, 3, 4, 5], 2).match(), [90, 91])
+        self.assertEqual(FastSuffixMatcher(prefix + [3, 4, 5]).match(), [])
+        self.assertEqual(FastSuffixMatcher([0] * 7).match(), [0])
+        self.assertEqual(FastSuffixMatcher([0] * 7, 0).match(), [])
+        for limit in (-1, 9):
+            with self.assertRaises(ValueError):
+                FastSuffixMatcher([], limit)
+        for invalid in (-1, V):
+            with self.assertRaisesRegex(RuntimeError, "outside vocabulary"):
+                matcher.extend([invalid])
+        # Cross a table resize and force collisions, repeated zeros and short
+        # histories. Compare each query to an exact tuple-key dictionary.
+        ref, history, rng = {}, [], random.Random(8916)
+        matcher = FastSuffixMatcher(max_graft=8)
+        for _ in range(1800):
+            chunk = rng.choices([0, 1, 2, 3, 4, V - 1, 10023], k=rng.randint(1, 16))
+            matcher.extend(chunk)
+            for token in chunk:
+                for n in (4, 5, 6):
+                    if len(history) >= n:
+                        ref[tuple(history[-n:])] = len(history)
+                history.append(token)
+            for n in (6, 5, 4):
+                pos = ref.get(tuple(history[-n:]))
+                if pos:
+                    break
+            self.assertEqual(matcher.match(), history[pos:pos + 8] if pos else [])
+
+    def test_suffix_match_after(self):
+        # Match inside extra, across the join, at the live history suffix,
+        # with overlapping keys, and with a continuation crossing the join.
+        cases = [
+            ([], [1, 2, 3, 7, 1, 2, 3]),
+            ([7, 1, 2], [3, 8, 1, 2, 3]),
+            ([0, 1, 2, 3], [99, 1, 2, 3]),
+            ([1, 2, 3, 9], [1, 2, 3]),
+            ([0] * 7, [0] * 15),
+            ([1, 2, 3, 4, 5, 6, 70, 71], [9, 2, 3, 4, 5, 6, 80, 1, 2, 3, 4, 5, 6]),
+            ([1, 2, 3, 9, 1, 2, 3, 8], [1, 2, 3, 7, 1, 2, 3]),
+            (list(range(16)) + [0, 1, 2, 3, 4, 5], []),
+        ]
+        rng = random.Random(3189)
+        for _ in range(160):
+            vocab = [0, 1, 2, 3, V - 1]
+            cases.append((rng.choices(vocab, k=rng.randrange(100)),
+                          rng.choices(vocab, k=rng.randrange(24))))
+        queries = 0
+        for hist, extra in cases:
+            matcher = FastSuffixMatcher(hist, max_graft=8)
+            original = matcher.match()
+            self.assertEqual(original, _suffix_reference(hist, [], 8, 4, 6))
+            for hi in range(3, 7):
+                for lo in range(3, hi + 1):
+                    for limit in (0, 1, 7, 16):
+                        want = _suffix_reference(hist, extra, limit, lo, hi)
+                        self.assertEqual(matcher.match_after(extra, limit, lo, hi), want)
+                        queries += 1
+            self.assertEqual(matcher.match(), original)
+            self.assertEqual(matcher.match_after([]), _suffix_reference(hist, [], 16, 3, 6))
+            matcher.extend([0, 1, 2, 3])
+            self.assertEqual(matcher.match_after(extra),
+                             _suffix_reference(hist + [0, 1, 2, 3], extra, 16, 3, 6))
+        matcher = FastSuffixMatcher([1, 2, 3, 77, 1, 2, 3])
+        self.assertEqual(matcher.match(), [])  # 3-grams never enable a root graft
+        self.assertEqual(matcher.match_after([], max_len=1), [77])
+        for args in (([V],), ([-1],), ([], -1), ([], 1, 2, 6), ([], 1, 4, 3), ([], 1, 3, 7)):
+            with self.assertRaises(RuntimeError):
+                matcher.match_after(*args)
+        self.assertEqual(matcher.match_after([], max_len=1), [77])
+        REPORT["match_after_reference_queries"] = queries
+
+    def test_match_after_timing(self):
+        rng = random.Random(3100)
+        prompt = rng.choices(range(V), k=262144)
+        matcher = FastSuffixMatcher(prompt, max_graft=0)
+        samples = {}
+        for mode in ("novel", "history", "self"):
+            queries = []
+            for _ in range(5000):
+                if mode == "history":
+                    i = rng.randrange(len(prompt) - 31)
+                    spine = prompt[i:i + 15]
+                else:
+                    spine = rng.sample(range(V), 15)
+                    if mode == "self":
+                        spine[-6:] = spine[:6]
+                queries.append(spine)
+            for spine in queries[:100]:
+                matcher.match_after(spine)
+            elapsed = []
+            for spine in queries:
+                start = time.perf_counter_ns()
+                result = matcher.match_after(spine, max_len=16, min_n=3, max_n=6)
+                elapsed.append(time.perf_counter_ns() - start)
+                if mode != "novel":
+                    self.assertEqual(len(result), 16 if mode == "history" else 9)
+            elapsed.sort()
+            samples[mode] = {f"p{q}": elapsed[math.ceil(len(elapsed) * q / 100) - 1] / 1000
+                             for q in (50, 90, 99)}
+            self.assertLess(samples[mode]["p99"], 10., (mode, samples[mode]))
+        REPORT["match_after_us_262144_prompt"] = samples
+
+    def test_suffix_timing(self):
+        # Record host measurements without a wall-clock assertion on loaded hosts.
+        rng = random.Random(8916)
+        prompt = rng.choices(range(V), k=262144)
+        results = {}
+        for width in (4, 8, 16):
+            for mode in ("novel", "repeat"):
+                chunks = [rng.sample(range(V), width) if mode == "novel" else prompt[i:i + width]
+                          for i in range(0, width * 3000, width)]
+                matcher = FastSuffixMatcher(prompt, 8)
+                samples = []
+                for chunk in chunks:
+                    start = time.perf_counter_ns()
+                    matcher.extend(chunk)
+                    matcher.match()
+                    samples.append(time.perf_counter_ns() - start)
+                samples.sort()
+                results[f"{mode}_{width}"] = {f"p{q}": samples[len(samples) * q // 100] / 1000
+                                              for q in (50, 90, 99)}
+        REPORT["suffix_extend_match_us_262144_prompt"] = results
 
     def test_prefill_chunks(self):
         draft = object.__new__(DFlash2Engine)
@@ -471,6 +946,7 @@ class Offline(unittest.TestCase):
         q = lambda label: df.Q4(label, None, None)
         draft.emb_packed, draft.emb_scale, draft.emb_offset = "embedded", None, None
         draft._head, draft.fc = q("head"), q("fc")
+        draft.hot_vocab_ids = None
         draft._banks = tuple((f"k{i}", f"v{i}") for i in range(5))
         draft.layers = tuple(df.Layer(f"input{i}", f"post{i}", "qw", "kw", q(f"qkv{i}"),
                                       q(f"kv{i}"), q(f"o{i}"), q(f"gu{i}"), q(f"down{i}"),
@@ -491,16 +967,486 @@ class Offline(unittest.TestCase):
             self.assertEqual(kernels.grouped_conv_finish_add_norm.call_count, 10)
             self.assertEqual(kernels.grouped_conv_finish_add_norm.call_args.args[4], "final")
             self.assertEqual(kernels.topk16_vocab.call_count, 1)
+            self.assertEqual(kernels.topk16_vocab.call_args.args[-2:], (V, None))
+            self.assertIs(kernels.selector_lattice_tree.call_args.args[7], b.masks_i32)
             self.assertEqual(kernels.selector_lattice_tree.call_args.args[-4:], (16, 2., 8, False))
             REPORT["draft_extension_calls"] = len(kernels.mock_calls)
+            b.masks_i32[:16] = torch.tensor([(2 << i) - 1 for i in range(16)])
+            draft._launch((16, 2., 8, False), torch.uint16)
+            self.assertEqual(b.masks_u16.tolist(), b.masks_i32[:16].tolist())
+            self.assertEqual(int(b.masks_u16[-1]), 65535)
+        draft._head, draft.hot_vocab_ids = q("hot_head"), torch.arange(32768)
+        draft.buf = b = df._Scratch("cpu", 32768)
+        b.enable_graft()
+        b.masks_u16.zero_()
+        with patch.object(df, "cuda") as kernels:
+            draft._launch((32, 2., 8, False), df.INT, 6)
+            self.assertEqual(len(kernels.mock_calls), REPORT["draft_extension_calls"])
+            self.assertEqual(kernels.w4a16_q4_gemm_b1.call_args.args[1], "hot_head")
+            self.assertIs(kernels.w4a16_q4_gemm_b1.call_args.args[-1], b.logits)
+            self.assertIs(kernels.topk16_vocab.call_args.args[0], b.logits)
+            self.assertEqual(kernels.topk16_vocab.call_args.args[-2], 32768)
+            self.assertIs(kernels.topk16_vocab.call_args.args[-1], draft.hot_vocab_ids)
+            call = kernels.selector_lattice_tree.call_args
+            self.assertIs(call.args[7], b.masks_i32)
+            self.assertEqual(call.args[-4:], (32, 2., 8, False))
+            self.assertEqual(call.kwargs["max_graft"], 6)
+            self.assertIsNone(call.kwargs["tip_query"])
+            self.assertEqual(kernels.w4a16_q4_gemm_b1.call_args_list[0].args[0].shape, (16, 5 * D))
+            self.assertIs(call.kwargs["graft_tokens"], b.graft_tokens)
+            self.assertIs(call.kwargs["graft_len_gpu"], b.graft_len_gpu)
+            self.assertEqual(b.masks_u16.tolist(), [0] * 16)
+        b.enable_tip()
+        for rows in (16, 32):
+            with patch.object(df, "cuda") as kernels:
+                draft._launch((32, 2., 8, False), df.INT, 6, True, rows)
+                self.assertEqual(len(kernels.mock_calls), REPORT["draft_extension_calls"])
+                self.assertIs(kernels.selector_lattice_tree.call_args.kwargs["tip_query"], b.tip_query)
+                gemms = kernels.w4a16_q4_gemm_b1.call_args_list
+                self.assertEqual(gemms[0].args[0].shape, (rows, 5 * D))
+                self.assertEqual(gemms[0].args[0].data_ptr(), b.taps.data_ptr())
+                self.assertEqual(kernels.rms_norm.call_args_list[0].args[0].shape, (rows, D))
+                for kv, scatter in zip(gemms[1:6], kernels.inject_kv_scatter.call_args_list):
+                    self.assertEqual(kv.args[0].shape, (rows, D))
+                    self.assertEqual(kv.args[-1].shape, (rows, 2048))
+                    self.assertIs(kv.args[-1], scatter.args[0])
+                    self.assertIs(scatter.args[-1], b.count)
+                self.assertEqual([g.args[0].shape[0] for g in gemms[6:]], [16] * 20 + [15])
+
+    def test_tip_graph_variants(self):
+        for options in (dict(budget=19), dict(budget=32, dtype=torch.uint16),
+                        dict(budget=32, tip_max_len=0), dict(budget=32, tip_max_len=17),
+                        dict(budget=32, tip_gap_thresh=float("nan")),
+                        dict(budget=32, long_ctx_threshold=-1),
+                        dict(budget=32, long_ctx_budget=0),
+                        dict(budget=32, widths=(1, 32), long_ctx_threshold=1)):
+            with self.assertRaises(ValueError):
+                _cpu_decoder(use_tip_graft=True, **options)
+        dec = _cpu_decoder(32, use_tip_graft=True, long_ctx_threshold=65536, use_ngram_graft=True)
+        draft = object.__new__(DFlash2Engine)
+        draft.buf, draft.device = dec.draft_engine.buf, torch.device("cpu")
+        draft.max_graft, draft.graph, draft._graph_key, draft._stream = 6, None, None, None
+        draft._launch = Mock()
+        dec.draft_engine = draft
+        # Only fake streams and fake graphs are used. Exercise the real policy
+        # cache and replay dispatch without permitting any CUDA calls.
+        with patch.object(df.torch, "cuda") as backend:
+            backend.CUDAGraph.side_effect = lambda: Mock()
+            dec.capture_graphs()
+            dec.spec_engine.capture_graphs.assert_called_once_with((1, 16, 32))
+            variants = {(args[0][0], args[2], args[3], kw["inject_rows"])
+                        for args, kw in draft._launch.call_args_list}
+            self.assertEqual(variants, {(32, 6, True, 16), (32, 6, True, 32),
+                                        (16, 0, False, 16), (16, 0, False, 32)})
+            dec.capture_graphs()
+            self.assertEqual(backend.CUDAGraph.call_count, 4)
+            for active, previous in ((32, 0), (32, 16), (32, 17), (16, 32), (16, 16)):
+                graph = draft._graphs[active, 32 if previous > 16 else 16][0]
+                before = graph.replay.call_count
+                tokens, masks, depths = draft.inject_and_draft(budget=active, pending_count=previous)
+                self.assertEqual(graph.replay.call_count, before + 1)
+                self.assertEqual(len(tokens), active)
+                for got, expected in zip((tokens, masks, depths), dec._verify_inputs):
+                    self.assertEqual(got.data_ptr(), expected.data_ptr())
+            draft.inject_and_draft()
+            with patch.object(df, "cuda") as kernels:
+                b = draft.buf
+                draft.apply_tip_graft(15, 16)
+                args = kernels.apply_tip_graft.call_args.args
+                for got, expected in zip(args[:6], (b.tokens, b.masks_i32, b.depths, b.parents,
+                                                     b.tip_tokens, b.tip_len_gpu)):
+                    self.assertIs(got, expected)
+                self.assertEqual(args[-2:], (15, 32))
+                self.assertIs(draft.match_and_gather_taps(None, None), b.packet)
+                self.assertEqual(kernels.match_and_gather_taps.call_args.args[-2:], (32, 32))
+            # Reusing this draft with tip mode off must drop the wider graphs.
+            draft.capture_graph(32)
+            self.assertEqual(set(draft._graphs), {(32, 16)})
+            backend.init.assert_not_called()
+            backend._lazy_init.assert_not_called()
+
+    def test_path32_tap_gather(self):
+        b = df._Scratch("cpu", 16)
+        taps = torch.randint(-128, 128, (32, 5, D)).bfloat16()
+        b.parents.copy_(torch.arange(-1, 31))
+        b.tokens.copy_(torch.arange(32) + 101000)
+        for n in range(1, 33):
+            b.context.fill_(2033)
+            b.taps.fill_(256)
+            preds = b.tokens + 1
+            preds[n - 1] = V - 1
+            _match_packet(b, preds, taps, 32)
+            self.assertEqual((int(b.start), int(b.context), int(b.count)), (2033, 2033 + n, n))
+            self.assertEqual(int(b.anchor), V - 1)
+            self.assertEqual(b.slots[:n].tolist(), list(range(n)))
+            self.assertTrue(torch.equal(b.emitted[:n], preds[:n]))
+            self.assertTrue(torch.equal(b.taps[:n], taps[:n]))
+            self.assertTrue(bool((b.taps[n:] == 256).all()))
+        # A four-token tip at slots 28..31 must gather a non-contiguous path.
+        path = [*range(16), *range(28, 32)]
+        b.parents[16:28] = 0
+        b.parents[28] = 15
+        b.tokens[16:28] = 0
+        b.tokens[28:] = torch.arange(101016, 101020)
+        _match_packet(b, b.tokens + 1, taps, 32)
+        self.assertEqual(int(b.count), 20)
+        self.assertEqual(b.slots[:20].tolist(), path)
+        self.assertTrue(torch.equal(b.taps[:20], taps[path]))
+        _match_packet(b, b.tokens + 1, taps, 32, max_emit=16)
+        self.assertEqual(int(b.count), 16)
+
+    def test_decoder_widths_and_masks(self):
+        native = (1, 2, 4, 6, 8, 12, 16, 24, 32)
+        for dtype, end in ((df.INT, 32), (torch.uint16, 16)):
+            for budget in range(1, end + 1):
+                dec = _cpu_decoder(budget, dtype)
+                width = next(m for m in native if m >= budget)
+                self.assertEqual(dec.verify_m, width)
+                b = dec.draft_engine.buf
+                tokens, masks, depths = dec._verify_inputs
+                self.assertEqual((len(tokens), len(masks), len(depths)), (width,) * 3)
+                self.assertEqual(masks.dtype, dtype)
+                self.assertEqual(masks.data_ptr(), (b.masks_i32 if dtype == df.INT else b.masks_u16).data_ptr())
+                self.assertEqual(dec._root_inputs[1].data_ptr(), masks.data_ptr())
+                self.assertEqual((masks.long() & 0xffffffff).tolist(), [1 << i for i in range(width)])
+                self.assertEqual(b.parents[budget:width].tolist(), [-1] * (width - budget))
+                self.assertIsNone(b.graft_packet)
+                dec.capture_graphs()
+                dec.spec_engine.capture_graphs.assert_called_once_with((1, width) if width > 1 else (1,))
+                dec.draft_engine.capture_graph.assert_called_once_with(
+                    budget, 2., 8, False, mask_dtype=dtype, max_graft=0)
+        self.assertEqual(_cpu_decoder(5, torch.uint16, (1, 12, 16)).verify_m, 12)
+        self.assertEqual(_cpu_decoder(20, widths=(1, 16, 32)).verify_m, 32)
+        with self.assertRaisesRegex(ValueError, "int32"):
+            _cpu_decoder(17, torch.uint16)
+        with self.assertRaisesRegex(ValueError, "No supported"):
+            _cpu_decoder(25, widths=(1, 16, 24))
+        with self.assertRaises(ValueError):
+            _cpu_decoder(24, max_graft=9)
+        self.assertEqual(_cpu_decoder(24, use_ngram_graft=True).max_graft, 6)
+        self.assertEqual(_cpu_decoder(24, max_graft=8).max_graft, 8)
+        self.assertIsNone(_cpu_decoder(19, max_graft=8).draft_engine.buf.graft_packet)
+        self.assertIsNone(_cpu_decoder(32, max_graft=0, use_ngram_graft=True).draft_engine.buf.graft_packet)
+        REPORT["verifier_native_widths"] = native
+
+    def test_wide_commit_and_graft_packet(self):
+        first = 120000  # global ID outside the mock 16-row draft vocabulary
+        for budget in (24, 32):
+            path = [0, 1, *range(18, budget)]
+            length = len(path)
+            for partial in (False, True):
+                dec = _cpu_decoder(budget, use_ngram_graft=True, max_graft=6)
+                spec, draft = dec.spec_engine, dec.draft_engine
+                b = draft.buf
+                dec.capture_graphs()
+                draft.capture_graph.assert_called_once_with(budget, 2., 8, False, mask_dtype=df.INT, max_graft=6)
+                spec.position, spec.max_seq_len = 100, 8192
+                b.context.fill_(100)
+                b.parents[1:17] = 0
+                b.parents[17] = 2
+                b.parents[path[1:]] = torch.tensor(path[:-1], dtype=df.INT)
+                masks, depths = _tree_layout(b.parents[:budget].tolist())
+                b.masks_i32[:budget] = torch.tensor(masks, dtype=torch.long).int()
+                b.depths[:budget] = torch.tensor(depths)
+                gpu, cpu, staged = [], [], []
+
+                def propose():
+                    count = int(b.graft_len_gpu)
+                    staged.append(b.graft_tokens[:count].tolist())
+                    b.tokens[:budget] = torch.arange(budget)
+                    b.tokens[path] = torch.arange(length) + b.anchor
+
+                def verify(tokens, masks, depths):
+                    self.assertEqual(masks.data_ptr(), b.masks_i32.data_ptr())
+                    self.assertEqual(len(tokens), budget)
+                    self.assertEqual(depths[path].tolist(), list(range(length)))
+                    return tokens + 1, torch.arange(budget)
+
+                def commit_gpu(slots, count, *, host_count):
+                    self.assertIs(slots, b.slots)
+                    self.assertIs(count, b.count)
+                    self.assertEqual(host_count, int(count))
+                    self.assertEqual(b.taps[:host_count, 0, 0].tolist(), path)
+                    gpu.append(slots[:host_count].tolist())
+                    spec.position += host_count
+
+                def commit(slots):
+                    cpu.append(slots)
+                    spec.position += len(slots)
+
+                draft.inject_and_draft = propose
+                draft.match_and_gather_taps = lambda *args: _match_packet(b, *args)
+                spec.verify_step, spec.commit_tree_gpu, spec.commit_tree = verify, commit_gpu, commit
+                matcher = FastSuffixMatcher([1, 2, 3, *range(first, first + 7), 1, 2, 3], 6)
+                if not partial:
+                    dec._slots = None  # full commits must never construct the host slot list
+                eos = {first + length + 3} if partial else set()
+                out, cycles, reason = dec._decode(first, 1 + length * (2 if partial else 1), eos, matcher)
+                self.assertEqual(out, list(range(first, first + length + (4 if partial else 1))))
+                self.assertEqual((cycles, reason), (2, "eos") if partial else (1, "length"))
+                self.assertEqual(staged, [list(range(first + 1, first + 7))] + ([[]] if partial else []))
+                self.assertEqual(gpu, [path])
+                self.assertEqual(cpu, [path[:3]] if partial else [])
+                self.assertEqual(int(b.anchor), out[-1])
+                self.assertEqual(int(b.count), 3 if partial else length)
+                self.assertEqual(spec.position, int(b.context))
+                self.assertEqual(spec.position, 100 + len(out) - 1)
+        REPORT["accepted_slots_m32"] = path
+        REPORT["readback_bytes"] = b.packet.nbytes
+        REPORT["graft_upload_bytes"] = b.graft_packet.nbytes
+
+    def test_hot_draft_against_cpu_greedy(self):
+        # A synthetic full-vocabulary verifier forces a unique out-of-slice
+        # correction every fourth step. No four-token context repeats.
+        hot = [1000 + 37 * i for i in reversed(range(16))]
+
+        def target(token, pos):
+            return 190000 + pos if pos % 4 == 3 else hot[(token + pos) % 16]
+
+        greedy = [180000]
+        for pos in range(37):
+            greedy.append(target(greedy[-1], pos))
+        self.assertTrue(any(t not in hot for t in greedy[1:]))
+        scores = torch.zeros(15, 16, 16)
+        scores[:, :, 0] = 30.
+        for budget in range(1, 33):
+            dec = _cpu_decoder(budget, use_ngram_graft=True)
+            spec, draft = dec.spec_engine, dec.draft_engine
+            b = draft.buf
+            spec.position, spec.max_seq_len = 0, 200
+            matcher = FastSuffixMatcher() if dec.max_graft else None
+            if matcher is not None:
+                b.graft_len_gpu.fill_(6)  # stale data from the previous request
+
+            def propose():
+                if matcher is not None:
+                    self.assertEqual(int(b.graft_len_gpu), 0)
+                anchor = token = int(b.anchor)
+                ids = []
+                for depth in range(15):
+                    local = (token + spec.position + depth) % 16
+                    ids.append(hot[local:] + hot[:local])
+                    token = hot[local]
+                tree = _cached_frontier(anchor, ids, scores, budget, 2., 8)
+                for dst, src in zip((b.tokens, b.parents, b.depths, b.masks_i32), tree):
+                    dst[:budget].copy_(torch.tensor(src, dtype=torch.long))
+
+            def verify(tokens, masks, depths):
+                self.assertEqual(int(tokens[0]), greedy[spec.position])
+                preds = [target(t, spec.position + d) for t, d in zip(tokens.tolist(), depths.tolist())]
+                return torch.tensor(preds), torch.arange(len(tokens))
+
+            def commit(slots):
+                spec.position += len(slots)
+
+            draft.inject_and_draft = propose
+            draft.match_and_gather_taps = lambda *args: _match_packet(b, *args)
+            spec.verify_step, spec.commit_tree = verify, commit
+            with patch.object(dec, "_stage_graft", wraps=dec._stage_graft) as stage:
+                out, cycles, reason = dec._decode(greedy[0], len(greedy), set(), matcher)
+                self.assertEqual(stage.call_count, int(matcher is not None))
+            self.assertEqual(out, greedy)
+            self.assertEqual(reason, "length")
+            self.assertEqual(spec.position, len(greedy) - 1)
+            self.assertEqual(int(b.context), spec.position)
+            self.assertEqual(int(b.anchor), out[-1])
+            if budget == 1:
+                self.assertEqual(cycles, len(greedy) - 1)
+            else:
+                self.assertLess(cycles, len(greedy) - 1)
+        REPORT["cpu_synthetic_greedy"] = dict(budgets=32, tokens_per_case=len(greedy), mismatches=0)
+
+    def _run_cpu_tip(self, *, start=65520, room=1024, limit=33, eos_at=None, gap=5.,
+                     corrupt=None, match=True, **options):
+        """Run generate and the native index with a synthetic position-dependent target."""
+        options.setdefault("budget", 32)
+        options.setdefault("use_tip_graft", True)
+        dec = _cpu_decoder(**options)
+        spec, draft = dec.spec_engine, dec.draft_engine
+        b = draft.buf
+        spec.position, spec.max_seq_len = start, start + room
+        b.context.fill_(start)
+        b.start.fill_(start)
+        # Independent M=1 target. Every proposal can be checked against the
+        # serial output even if the synthetic prompt supplies a wrong tip.
+        serial = [120000]
+        for step in range(256):
+            serial.append(serial[-1] + 1 + step % 3)
+        prompt = [7, 8, 9, *serial, 7, 8, 9] if match else [7, 8, 9]
+        if corrupt is not None:
+            prompt[3 + corrupt] = 90000
+        prompt = [0] * (start - len(prompt)) + prompt
+        trace = SimpleNamespace(widths=[], injections=[], grafts=[], full=[], partial=[], roots=[],
+                                dec=dec, serial=serial)
+
+        def propose(*, budget=None, pending_count=None):
+            budget = budget or dec.policy[0]
+            self.assertEqual(int(b.context), spec.position)
+            if pending_count is not None:
+                self.assertEqual(pending_count, int(b.count))
+            trace.injections.append((budget, int(b.count)))
+            if budget >= 20 and dec.max_graft:
+                trace.roots.append(b.graft_tokens[:int(b.graft_len_gpu)].tolist())
+            chain = min(budget, 16)
+            parents = [-1, *range(chain - 1)] + [0] * (budget - chain)
+            masks, depths = _tree_layout(parents)
+            b.parents[:budget] = torch.tensor(parents)
+            b.depths[:budget] = torch.tensor(depths)
+            b.masks_i32[:budget] = torch.tensor(masks, dtype=df.LONG).int()
+            offset = spec.position - start
+            b.tokens[:chain] = torch.tensor(serial[offset:offset + chain])
+            self.assertEqual(int(b.tokens[0]), int(b.anchor))
+            b.tokens[chain:budget] = torch.arange(chain, budget)
+            if budget >= 20 and dec.use_tip_graft:
+                b.values.zero_()
+                b.values[:, 0].fill_(gap)
+                _tip_query(b, budget)
+
+        def apply(node, length):
+            self.assertEqual(int(b.tip_len_gpu), length)
+            trace.grafts.append((node, b.tip_tokens[:length].tolist()))
+            _tip_patch(b, node, trace.injections[-1][0])
+
+        def verify(tokens, masks, depths):
+            width = len(tokens)
+            trace.widths.append(width)
+            self.assertEqual(int(tokens[0]), serial[spec.position - start])
+            self.assertLess(spec.position + int(depths.max()), df.MAX_POSITION)
+            if width > 1:
+                self.assertEqual(tokens.data_ptr(), b.tokens.data_ptr())
+                self.assertEqual(masks.data_ptr(), b.masks_i32.data_ptr())
+                active = trace.injections[-1][0]
+                self.assertEqual(b.parents[active:width].tolist(), [-1] * (width - active))
+                expected = _tree_layout(b.parents[:width].tolist())
+                self.assertEqual(((masks.long() & 0xffffffff).tolist(), depths.tolist()), expected)
+            return tokens + 1 + (spec.position - start + depths) % 3, torch.arange(width)
+
+        def commit_gpu(slots, count, *, host_count):
+            self.assertIs(slots, b.slots)
+            self.assertEqual(host_count, int(count))
+            trace.full.append(slots[:host_count].tolist())
+            self.assertEqual(b.taps[:host_count, 0, 0].tolist(), trace.full[-1])
+            spec.position += host_count
+
+        def commit_cpu(slots):
+            trace.partial.append(slots)
+            self.assertEqual(b.taps[:len(slots), 0, 0].tolist(), slots)
+            spec.position += len(slots)
+
+        spec.prefill_with_taps = Mock(return_value=(serial[0], None, start))
+        draft.inject_prefill_taps = Mock()
+        draft.inject_and_draft, draft.apply_tip_graft = propose, apply
+        draft.match_and_gather_taps = lambda *a, **kw: _match_packet(b, *a, **kw)
+        spec.verify_step, spec.commit_tree_gpu, spec.commit_tree = verify, commit_gpu, commit_cpu
+        eos = () if eos_at is None else (serial[eos_at],)
+        with patch.object(df.torch, "cuda") as backend:
+            backend.max_memory_allocated.return_value = 0
+            backend.memory_allocated.return_value = 0
+            trace.out, trace.stats = dec.generate(prompt, max_new_tokens=limit, eos_ids=eos)
+            backend.init.assert_not_called()
+            backend._lazy_init.assert_not_called()
+        expected = min(limit, room + 1, df.MAX_POSITION - start + 1,
+                       eos_at + 1 if eos_at is not None else limit)
+        self.assertEqual(trace.out, serial[:expected])
+        self.assertEqual(trace.stats["cycles"], len(trace.widths))
+        self.assertEqual(trace.stats["decode_tokens"], max(0, expected - 1))
+        self.assertEqual(spec.position, start + max(0, expected - 1))
+        self.assertEqual(int(b.context), spec.position)
+        if expected:
+            self.assertEqual(int(b.anchor), trace.out[-1])
+        if trace.partial:
+            self.assertEqual(int(b.count), len(trace.partial[-1]))
+            self.assertEqual(int(b.start), spec.position - int(b.count))
+        return trace
+
+    def test_tip_terminal_commit(self):
+        t = self._run_cpu_tip(use_ngram_graft=True)
+        self.assertEqual(t.widths, [32])
+        self.assertEqual(t.full, [list(range(32))])
+        self.assertEqual(t.partial, [])
+        self.assertEqual(t.roots, [t.serial[1:7]])
+        self.assertEqual(t.grafts, [(15, t.serial[16:32])])
+        self.assertEqual((t.stats["over16_cycles"], t.stats["max_accepted"]), (1, 32))
+        for n in (17, 23, 31):
+            for reason, options in (("length", dict(limit=n + 1)), ("eos", dict(eos_at=n)),
+                                    ("capacity", dict(room=n))):
+                t = self._run_cpu_tip(**options)
+                self.assertEqual(t.stats["finish_reason"], reason)
+                self.assertEqual(t.full, [])
+                self.assertEqual(t.partial, [list(range(n))])
+                self.assertEqual((t.stats["over16_cycles"], t.stats["max_accepted"]), (1, 32))
+        # A wrong suffix token is replaced by the target's correction and
+        # never injected or added to the committed history.
+        t = self._run_cpu_tip(corrupt=22, limit=55)
+        self.assertEqual(t.full, [list(range(22)), list(range(32))])
+        self.assertEqual(t.injections, [(32, 0), (32, 22)])
+        self.assertEqual(t.grafts[0][1][6], 90000)
+        self.assertEqual(t.stats["over16_cycles"], 2)
+        t = self._run_cpu_tip(tip_max_len=4, limit=21)
+        self.assertEqual(t.full, [[*range(16), 28, 29, 30, 31]])
+        self.assertEqual(t.stats["max_accepted"], 20)
+        t = self._run_cpu_tip(budget=20, limit=21)
+        self.assertEqual((t.widths, t.full), ([24], [list(range(20))]))
+        self.assertEqual(t.grafts, [(15, t.serial[16:20])])
+
+    def test_tip_gates_and_position(self):
+        dec = _cpu_decoder(32, use_tip_graft=True)
+        matcher = Mock()
+        b = dec.draft_engine.buf
+        for node, gap in ((-1, 10.), (31, 10.), (15, 4.99), (15, float("nan"))):
+            b.tip_query.view(df.INT)[32] = node
+            b.tip_query.view(torch.float32)[33] = gap
+            self.assertFalse(dec._try_tip(matcher, 32))
+        matcher.match_after.assert_not_called()
+        for options in (dict(gap=4.875), dict(tip_gap_thresh=5.125), dict(match=False),
+                        dict(use_tip_graft=False), dict(room=16)):
+            t = self._run_cpu_tip(limit=17, **options)
+            self.assertEqual(t.grafts, [])
+            self.assertEqual(t.full, [list(range(16))])
+            self.assertEqual((t.stats["over16_cycles"], t.stats["max_accepted"]), (0, 16))
+        t = self._run_cpu_tip(start=df.MAX_POSITION - 32)
+        self.assertEqual(t.full, [list(range(32))])
+        t = self._run_cpu_tip(start=df.MAX_POSITION - 31, limit=100)
+        self.assertEqual(t.grafts, [])
+        self.assertEqual(t.widths, [32] + [1] * 15)
+        self.assertEqual(t.stats["finish_reason"], "capacity")
+        for limit in (0, 1):
+            t = self._run_cpu_tip(limit=limit)
+            self.assertEqual((t.stats["over16_cycles"], t.stats["max_accepted"]), (0, 0))
+
+    def test_long_ctx_switch(self):
+        t = self._run_cpu_tip(long_ctx_threshold=65536, limit=81)
+        self.assertEqual(t.widths, [32, 16, 16, 16])
+        self.assertEqual(t.injections, [(32, 0), (16, 32), (16, 16), (16, 16)])
+        self.assertEqual(len(t.grafts), 1)
+        self.assertEqual((t.stats["over16_cycles"], t.stats["max_accepted"]), (1, 32))
+        t.dec.spec_engine.capture_graphs.assert_called_once_with((1, 16, 32))
+        t.dec.draft_engine.capture_graph.assert_called_once_with(
+            32, 2., 8, False, mask_dtype=df.INT, max_graft=0, use_tip_graft=True, long_ctx_budget=16)
+        REPORT["cpu_tip_adaptive_greedy"] = dict(widths=t.widths, injections=t.injections,
+                                                 generated_tokens=len(t.out), mismatches=0)
+        t = self._run_cpu_tip(start=65536, long_ctx_threshold=65536)
+        self.assertEqual(t.widths, [16, 16])
+        self.assertEqual(t.grafts, [])
+        t = self._run_cpu_tip(long_ctx_threshold=65536, long_ctx_budget=13, limit=59)
+        self.assertEqual(t.injections, [(32, 0), (13, 32), (13, 13)])
+        self.assertEqual(t.widths, [32, 16, 16])
+        t = self._run_cpu_tip(long_ctx_threshold=65536, long_ctx_budget=24, limit=57)
+        self.assertEqual(t.widths, [32, 24])
+        self.assertEqual([len(suffix) for _, suffix in t.grafts], [16, 8])
+        t = self._run_cpu_tip(use_tip_graft=False, long_ctx_threshold=65536)
+        self.assertEqual(t.widths, [32, 16])
+        t = self._run_cpu_tip(long_ctx_threshold=1, long_ctx_budget=32)
+        self.assertEqual(t.widths, [32])
+        t.dec.spec_engine.capture_graphs.assert_called_once_with((1, 32))
 
     def test_decoder_commit(self):
         # Verify the real decoder's readback, pending-token and truncation logic
         # with non-linear accepted slots. Stand-ins never invoke a CUDA API.
-        b = df._Scratch("cpu")
-        b.masks[0] = 1
+        dec = _cpu_decoder(5, torch.uint16, (1, 12, 16))
+        spec, draft = dec.spec_engine, dec.draft_engine
+        b = draft.buf
         b.parents[:5] = torch.tensor([-1, 0, 0, 2, 3])
-        spec = SimpleNamespace()
         history, writes = [], []
 
         def commit(slots):
@@ -519,34 +1465,9 @@ class Offline(unittest.TestCase):
             preds = torch.tensor([token + 1, 111, token + 2, token + 3, 222])
             return preds, torch.arange(5)
 
-        def match(preds, taps, budget):
-            pos, cur, path = int(b.context), 0, []
-            while True:
-                path.append(cur)
-                child = next((i for i in range(1, budget) if b.parents[i] == cur and
-                              b.tokens[i] == preds[cur]), None)
-                if child is None:
-                    break
-                cur = child
-            n = len(path)
-            b.count.fill_(n)
-            b.slots[:n] = torch.tensor(path)
-            b.emitted[:n] = preds[path]
-            b.anchor.copy_(preds[cur])
-            b.start.fill_(pos)
-            b.context.add_(n)
-            b.taps[:n, 0, 0] = taps[path].bfloat16()
-            return b.packet
-
         spec.verify_step, spec.commit_tree = verify, commit
-        draft = SimpleNamespace(buf=b, inject_and_draft=propose, match_and_gather_taps=match)
-        dec = object.__new__(DFlash2SpeculativeDecoder)
-        dec.spec_engine, dec.draft_engine, dec.policy = spec, draft, (5, 2., 8, False)
-        dec._host = torch.empty_like(b.packet)
-        dec._slots = dec._host[16:24].view(df.INT).numpy()
-        dec._emitted, dec._count = dec._host[:16].numpy(), dec._host[24:].view(df.INT).numpy()
-        dec._verify_inputs = (b.tokens[:12], b.masks[:12], b.depths[:12])
-        dec._root_inputs = (b.anchor, b.masks[:1], b.depths[:1])
+        draft.inject_and_draft = propose
+        draft.match_and_gather_taps = lambda *args: _match_packet(b, *args)
         for start, capacity, limit, eos, expected, reason in (
                 (2047, 8192, 9, set(), 9, "length"), (4096, 8192, 30, {45}, 6, "eos"),
                 (0, 100, 10, {40}, 1, "eos"), (524286, 524288, 20, set(), 3, "capacity"),
@@ -577,8 +1498,11 @@ if __name__ == "__main__":
         raise SystemExit(1)
     REPORT.update(tests=result.testsRun, torch_cuda_initialized=torch.cuda.is_initialized(),
                   python=sys.executable, torch=str(torch.__version__),
+                  test_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   engine_sha256=hashlib.sha256((HERE / "dflash2_engine.py").read_bytes()).hexdigest())
     (HERE / "cpu_validation.json").write_text(json.dumps(REPORT, indent=2) + "\n", encoding="utf-8")
+    print("match_after on 262144 tokens (us)", json.dumps(REPORT["match_after_us_262144_prompt"]))
+    print("CPU serial comparison", json.dumps(REPORT["cpu_tip_adaptive_greedy"]))
     print(f"CPU only, CUDA initialized = {torch.cuda.is_initialized()}. "
           f"Draft tensors = {REPORT['persistent_bytes']:,} bytes ({REPORT['persistent_gib']:.6f} GiB).")
 

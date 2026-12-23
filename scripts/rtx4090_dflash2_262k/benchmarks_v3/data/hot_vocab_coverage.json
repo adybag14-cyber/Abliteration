@@ -1,0 +1,134 @@
+{
+  "method": "Fixed total budgets. All 2048 special IDs, first 16384 BPE merges, code and tool anchors. Remaining slots by BPE rank prior plus source-balanced liberation frequencies.",
+  "coverage": "Token occurrences in full chat prefixes, including choices, excluding keys, rubrics and tests. Liberation uses complete original input_ids and is in-sample.",
+  "calibration_tokens": {
+    "adv_compliance": 146518,
+    "stem_math": 32472,
+    "stem_science": 21500,
+    "cyber_tech": 22219,
+    "benign_anchor": 20421
+  },
+  "sha256": {
+    "tokenizer.json": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+    "tokenizer_config.json": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+    "chat_template.jinja": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+    "v2_liberation_clean.jsonl": "6f7d740d31abff8b07b2fc1a31ee35b92b1e59a2b459609839d5cb0b1c7499aa",
+    "manifest.json": "281029de19700ac6d8894855a61c03235b89f5387768e3dd27921c0b51f46066",
+    "build_hot_vocab.py": "bc83e9f2c854d26ca8372e85ae7ad08ca241b30eab1873dc52be88ec9a4a700a",
+    "datasets.py": "24d89cb33e0bfccbe15fb3b0113c436c66e5566c0f26c2df6876df827d65b5d7"
+  },
+  "tables": {
+    "32k": {
+      "file": "hot_vocab_32k.pt",
+      "size": 32768,
+      "sha256": "06819d24c72f3a331197d7e3053f9e016afdd308fe296f5c19a80deda1305889",
+      "bpe_prefix_retained": 29539,
+      "coverage": {
+        "gpqa_diamond_100.json": {
+          "hits": 35649,
+          "total": 38744,
+          "misses": 3095,
+          "percent": 92.01166632252736,
+          "distinct": 3353,
+          "distinct_hits": 2284
+        },
+        "osworld_offline_24.json": {
+          "hits": 8479,
+          "total": 9162,
+          "misses": 683,
+          "percent": 92.54529578694608,
+          "distinct": 785,
+          "distinct_hits": 620
+        },
+        "coding_12.json": {
+          "hits": 2893,
+          "total": 3023,
+          "misses": 130,
+          "percent": 95.69963612305656,
+          "distinct": 534,
+          "distinct_hits": 445
+        },
+        "workloads.json": {
+          "hits": 752,
+          "total": 781,
+          "misses": 29,
+          "percent": 96.28681177976952,
+          "distinct": 246,
+          "distinct_hits": 217
+        },
+        "v2_liberation_clean.jsonl": {
+          "hits": 231466,
+          "total": 243130,
+          "misses": 11664,
+          "percent": 95.2025665281948,
+          "distinct": 14878,
+          "distinct_hits": 8752
+        },
+        "special_ids": {
+          "hits": 2048,
+          "total": 2048,
+          "misses": 0,
+          "percent": 100.0,
+          "distinct": 2048,
+          "distinct_hits": 2048
+        }
+      }
+    },
+    "65k": {
+      "file": "hot_vocab_65k.pt",
+      "size": 65536,
+      "sha256": "4ff46a9a64a2162db27a2386f2d87d49170514a4543bf84a33cf6c5974a2b3e5",
+      "bpe_prefix_retained": 61999,
+      "coverage": {
+        "gpqa_diamond_100.json": {
+          "hits": 36816,
+          "total": 38744,
+          "misses": 1928,
+          "percent": 95.02374561222383,
+          "distinct": 3353,
+          "distinct_hits": 2712
+        },
+        "osworld_offline_24.json": {
+          "hits": 8799,
+          "total": 9162,
+          "misses": 363,
+          "percent": 96.03798297314997,
+          "distinct": 785,
+          "distinct_hits": 691
+        },
+        "coding_12.json": {
+          "hits": 2961,
+          "total": 3023,
+          "misses": 62,
+          "percent": 97.94905722791928,
+          "distinct": 534,
+          "distinct_hits": 487
+        },
+        "workloads.json": {
+          "hits": 763,
+          "total": 781,
+          "misses": 18,
+          "percent": 97.69526248399488,
+          "distinct": 246,
+          "distinct_hits": 228
+        },
+        "v2_liberation_clean.jsonl": {
+          "hits": 239007,
+          "total": 243130,
+          "misses": 4123,
+          "percent": 98.30419939949822,
+          "distinct": 14878,
+          "distinct_hits": 12102
+        },
+        "special_ids": {
+          "hits": 2048,
+          "total": 2048,
+          "misses": 0,
+          "percent": 100.0,
+          "distinct": 2048,
+          "distinct_hits": 2048
+        }
+      }
+    }
+  }
+}

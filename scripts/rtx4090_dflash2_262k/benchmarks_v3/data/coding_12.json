@@ -1,0 +1,585 @@
+[
+  {
+    "id": "interval-union",
+    "language": "python",
+    "category": "algorithm",
+    "entry": "merge_intervals",
+    "prompt": "Implement merge_intervals(intervals) for an unsorted list of closed integer intervals [lo, hi]. Return sorted disjoint lists of endpoints merging overlaps and shared endpoints, but leave adjacent non-overlapping intervals separate. Do not modify the input. Aim for O(n log n).",
+    "tests": [
+      {
+        "args": [
+          []
+        ],
+        "expected": []
+      },
+      {
+        "args": [
+          [
+            [
+              4,
+              7
+            ],
+            [
+              1,
+              4
+            ],
+            [
+              9,
+              11
+            ],
+            [
+              2,
+              3
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            1,
+            7
+          ],
+          [
+            9,
+            11
+          ]
+        ]
+      },
+      {
+        "args": [
+          [
+            [
+              -1,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              1,
+              2
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      },
+      {
+        "args": [
+          [
+            [
+              6,
+              6
+            ],
+            [
+              6,
+              6
+            ],
+            [
+              8,
+              9
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            6,
+            6
+          ],
+          [
+            8,
+            9
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "id": "lower-bound",
+    "language": "python",
+    "category": "bug fix",
+    "entry": "first_ge",
+    "prompt": "Repair this binary search for a sorted nondecreasing list of integers. Return the first index whose value is at least x, or len(a) if none, in O(log n). It sometimes hangs or drops a duplicate.\n\ndef first_ge(a, x):\n    lo, hi = 0, len(a) - 1\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if a[mid] < x:\n            lo = mid\n        else:\n            hi = mid - 1\n    return lo",
+    "tests": [
+      {
+        "args": [
+          [],
+          7
+        ],
+        "expected": 0
+      },
+      {
+        "args": [
+          [
+            1,
+            3,
+            3,
+            3,
+            7
+          ],
+          3
+        ],
+        "expected": 1
+      },
+      {
+        "args": [
+          [
+            2,
+            4
+          ],
+          5
+        ],
+        "expected": 2
+      },
+      {
+        "args": [
+          [
+            -5,
+            -2,
+            8,
+            10
+          ],
+          0
+        ],
+        "expected": 2
+      },
+      {
+        "args": [
+          [
+            9
+          ],
+          -1
+        ],
+        "expected": 0
+      },
+      {
+        "args": [
+          [
+            0,
+            1
+          ],
+          1
+        ],
+        "expected": 1
+      }
+    ]
+  },
+  {
+    "id": "billing-rollup",
+    "language": "python",
+    "category": "refactor",
+    "entry": "net_by_user",
+    "prompt": "Refactor a quadratic billing rollup into one pass. net_by_user(rows) accepts a list of [user, cents, void] records with a string user ID, signed integer cents and a boolean void flag. Return a dict of non-void totals per user. Keep zero balances and omit users with only void entries. Preserve the input.",
+    "tests": [
+      {
+        "args": [
+          []
+        ],
+        "expected": {}
+      },
+      {
+        "args": [
+          [
+            [
+              "a",
+              10,
+              false
+            ],
+            [
+              "b",
+              20,
+              true
+            ],
+            [
+              "a",
+              -10,
+              false
+            ]
+          ]
+        ],
+        "expected": {
+          "a": 0
+        }
+      },
+      {
+        "args": [
+          [
+            [
+              "a",
+              5,
+              false
+            ],
+            [
+              "b",
+              4,
+              false
+            ],
+            [
+              "a",
+              8,
+              true
+            ],
+            [
+              "a",
+              -8,
+              false
+            ]
+          ]
+        ],
+        "expected": {
+          "a": -3,
+          "b": 4
+        }
+      },
+      {
+        "args": [
+          [
+            [
+              "",
+              0,
+              false
+            ],
+            [
+              "b",
+              40,
+              true
+            ]
+          ]
+        ],
+        "expected": {
+          "": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "event-window",
+    "language": "python",
+    "category": "algorithm",
+    "entry": "longest_unique",
+    "prompt": "A telemetry agent needs longest_unique(events), the length of the longest contiguous subarray of distinct string event IDs. Implement a one-pass sliding window with a map or set. Return 0 for empty input.",
+    "tests": [
+      {
+        "args": [
+          []
+        ],
+        "expected": 0
+      },
+      {
+        "args": [
+          [
+            "a",
+            "b",
+            "b",
+            "a"
+          ]
+        ],
+        "expected": 2
+      },
+      {
+        "args": [
+          [
+            "",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "expected": 1
+      },
+      {
+        "args": [
+          [
+            "A",
+            "B",
+            "A",
+            "C",
+            "D",
+            "B",
+            "E"
+          ]
+        ],
+        "expected": 5
+      },
+      {
+        "args": [
+          [
+            "x",
+            "y",
+            "z"
+          ]
+        ],
+        "expected": 3
+      }
+    ]
+  },
+  {
+    "id": "worker-batches",
+    "language": "python",
+    "category": "pipeline repair",
+    "entry": "pack_batches",
+    "prompt": "A job dispatcher currently drops the final partial batch. Write pack_batches(sizes, limit) returning a list of lists of sizes. Process nonnegative integers in order, greedily filling the current batch while the sum is at most the positive limit. A single oversized job must form its own batch, even next to a zero. No empty batches.",
+    "tests": [
+      {
+        "args": [
+          [],
+          2
+        ],
+        "expected": []
+      },
+      {
+        "args": [
+          [
+            1,
+            2,
+            4,
+            2,
+            5
+          ],
+          6
+        ],
+        "expected": [
+          [
+            1,
+            2
+          ],
+          [
+            4,
+            2
+          ],
+          [
+            5
+          ]
+        ]
+      },
+      {
+        "args": [
+          [
+            0,
+            9,
+            0,
+            2
+          ],
+          2
+        ],
+        "expected": [
+          [
+            0
+          ],
+          [
+            9
+          ],
+          [
+            0,
+            2
+          ]
+        ]
+      },
+      {
+        "args": [
+          [
+            2,
+            0,
+            0,
+            1
+          ],
+          2
+        ],
+        "expected": [
+          [
+            2,
+            0,
+            0
+          ],
+          [
+            1
+          ]
+        ]
+      },
+      {
+        "args": [
+          [
+            0,
+            0
+          ],
+          1
+        ],
+        "expected": [
+          [
+            0,
+            0
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "id": "cpp-bounded-copy",
+    "language": "cpp",
+    "category": "C++20 refactor",
+    "prompt": "Replace a pointer-and-length byte copy with a C++20 function bool copy_bytes(std::span<const std::byte> src, std::span<std::byte> dst). Reject undersized destinations before any write. Handle empty and overlapping buffers safely using std::memmove. Include standard headers.",
+    "required_patterns": [
+      "#\\s*include\\s*<span>",
+      "#\\s*include\\s*<cstring>",
+      "#\\s*include\\s*<cstddef>",
+      "bool\\s+copy_bytes\\s*\\(\\s*std::span\\s*<\\s*const\\s+std::byte\\s*>\\s*src\\s*,\\s*std::span\\s*<\\s*std::byte\\s*>\\s*dst\\s*\\)",
+      "if\\s*\\(\\s*(?:dst\\.size\\(\\)\\s*<\\s*src\\.size\\(\\)|src\\.size\\(\\)\\s*>\\s*dst\\.size\\(\\))\\s*\\)\\s*\\{?\\s*return\\s+false\\s*;[\\s\\S]*std::memmove",
+      "src\\.(?:empty|size)\\(\\)\\s*(?:[!=><]=?\\s*0)?\\s*\\)\\s*\\{?\\s*(?:return\\s+true|std::memmove)",
+      "std::memmove\\s*\\(\\s*dst\\.data\\(\\)\\s*,\\s*src\\.data\\(\\)\\s*,\\s*src\\.size(?:_bytes)?\\(\\)\\s*\\)\\s*;[\\s\\S]*return\\s+true\\s*;"
+    ]
+  },
+  {
+    "id": "cuda-saxpy",
+    "language": "cuda",
+    "category": "CUDA indexing fix",
+    "prompt": "Write only a CUDA C++ __global__ void saxpy(float a, const float* x, float* y, int n) kernel for contiguous arrays. Fix the bug where the old kernel only used threadIdx.x. Use a one-dimensional global index named i, one element per thread and an explicit boundary guard before y[i] = a * x[i] + y[i].",
+    "required_patterns": [
+      "__global__\\s+void\\s+saxpy\\s*\\(\\s*float\\s+a\\s*,\\s*const\\s+float\\s*\\*\\s*x\\s*,\\s*float\\s*\\*\\s*y\\s*,\\s*int\\s+n\\s*\\)",
+      "\\bi\\s*=\\s*(?:blockIdx\\.x\\s*\\*\\s*blockDim\\.x|blockDim\\.x\\s*\\*\\s*blockIdx\\.x)\\s*\\+\\s*threadIdx\\.x\\s*;",
+      "if\\s*\\(\\s*i\\s*(?:<\\s*n\\s*\\)\\s*\\{?|>=\\s*n\\s*\\)\\s*\\{?\\s*return\\s*;\\s*\\}?)\\s*y\\s*\\[i\\]\\s*(?:=\\s*a\\s*\\*\\s*x\\[i\\]\\s*\\+\\s*y\\[i\\]|\\+=\\s*a\\s*\\*\\s*x\\[i\\])\\s*;"
+    ]
+  },
+  {
+    "id": "ts-result",
+    "language": "typescript",
+    "category": "TypeScript API",
+    "prompt": "Define and export a TypeScript discriminated union Result<T> with variants {ok: true, value: T} and {ok: false, error: string}. Implement export function mapResult<T, U>(r: Result<T>, fn: (v: T) => U): Result<U>. Invoke fn on success only. Reuse the original failure object. Use an if or ternary and no casts.",
+    "required_patterns": [
+      "export\\s+type\\s+Result\\s*<T>\\s*=",
+      "ok\\s*:\\s*true\\s*[,;]\\s*value\\s*:\\s*T\\b",
+      "ok\\s*:\\s*false\\s*[,;]\\s*error\\s*:\\s*string",
+      "export\\s+function\\s+mapResult\\s*<T,\\s*U>\\s*\\(\\s*r\\s*:\\s*Result<T>\\s*,\\s*fn\\s*:\\s*\\(\\s*\\w+\\s*:\\s*T\\s*\\)\\s*=>\\s*U\\s*\\)\\s*:\\s*Result<U>",
+      "\\br\\.ok\\b",
+      "value\\s*:\\s*fn\\s*\\(\\s*r\\.value\\s*\\)",
+      "(?:return|:)\\s+r\\s*(?:;|\\n|\\})"
+    ]
+  },
+  {
+    "id": "ts-inflight",
+    "language": "typescript",
+    "category": "TypeScript async bug fix",
+    "prompt": "Fix a race in a request coalescer. Given an existing Map<string, Promise<string>> named pending and fetchText(key: string): Promise<string>, implement export function load(key: string): Promise<string>. Reuse any pending promise. Store the new promise before returning it. Chain finally to remove the entry on both resolution and rejection. Use a non-async function.",
+    "required_patterns": [
+      "export\\s+function\\s+load\\s*\\(\\s*key\\s*:\\s*string\\s*\\)\\s*:\\s*Promise<string>",
+      "pending\\.(?:get|has)\\(key\\)[\\s\\S]*?\\breturn\\s+[\\w.()]+",
+      "fetchText\\(key\\)\\s*\\.finally\\s*\\(",
+      "pending\\.delete\\(key\\)",
+      "pending\\.set\\(key,\\s*(\\w+)\\)\\s*;?\\s*return\\s+\\1\\b"
+    ]
+  },
+  {
+    "id": "bash-log-archive",
+    "language": "bash",
+    "category": "DevOps",
+    "prompt": "Write a Bash script for CI invoked as archive.sh SOURCE DEST. Enable set -euo pipefail, change directory to \"$1\", and use GNU find . and tar in a single pipeline to write a gzip archive at absolute path \"$2\" outside SOURCE. Include only regular *.log files recursively. Handle spaces and newlines using -print0, --null and --files-from=-. No intermediate files.",
+    "required_patterns": [
+      "set\\s+-euo\\s+pipefail",
+      "cd\\s+(?:--\\s+)?\"\\$\\{?1\\}?\"",
+      "find\\s+\\.\\s+-type\\s+f\\s+-name\\s+['\"]\\*\\.log['\"]\\s+-print0\\s*\\|\\s*tar\\b",
+      "tar\\s+.*--null\\s+.*--files-from=-",
+      "(?:-[cz]*[cz]f\\s*|--file[= ])\"\\$\\{?2\\}?\"",
+      "tar\\s+.*(?:-[czf]*z|--gzip)",
+      "tar\\s+.*(?:-[czf]*c|--create)"
+    ]
+  },
+  {
+    "id": "sql-last-event",
+    "language": "sql",
+    "category": "analytics",
+    "prompt": "SQLite schema events(id INTEGER PRIMARY KEY, device TEXT, ts INTEGER, reading INTEGER). Return device, reading for the newest event per device, breaking timestamp ties by largest id. Sort by device ascending. Use one read-only SELECT, optionally with CTEs.",
+    "setup": "CREATE TABLE events(id INTEGER PRIMARY KEY, device TEXT, ts INTEGER, reading INTEGER)",
+    "tests": [
+      {
+        "inserts": [
+          "INSERT INTO events VALUES (1,'a',7,20),(2,'b',6,25),(3,'a',7,15),(4,'b',2,99)"
+        ],
+        "expected": [
+          [
+            "a",
+            15
+          ],
+          [
+            "b",
+            25
+          ]
+        ]
+      },
+      {
+        "inserts": [
+          "INSERT INTO events VALUES (8,'x',-2,NULL),(1,'x',-5,4),(2,'Z',3,0)"
+        ],
+        "expected": [
+          [
+            "Z",
+            0
+          ],
+          [
+            "x",
+            null
+          ]
+        ]
+      },
+      {
+        "inserts": [],
+        "expected": []
+      }
+    ]
+  },
+  {
+    "id": "sql-all-accounts",
+    "language": "sql",
+    "category": "analytics",
+    "prompt": "SQLite schema accounts(id INTEGER PRIMARY KEY), charges(account_id INTEGER, cents INTEGER, state TEXT). Return each account id and its total signed cents for state 'paid', including zero for accounts with no paid charges. Ignore orphan charges. Sort by id ascending. Use one read-only SELECT, optionally with CTEs.",
+    "setup": "CREATE TABLE accounts(id INTEGER PRIMARY KEY); CREATE TABLE charges(account_id INTEGER, cents INTEGER, state TEXT)",
+    "tests": [
+      {
+        "inserts": [
+          "INSERT INTO accounts VALUES (3),(2),(1)",
+          "INSERT INTO charges VALUES (1,10,'paid'),(1,-3,'paid'),(3,7,'void'),(7,12,'paid')"
+        ],
+        "expected": [
+          [
+            1,
+            7
+          ],
+          [
+            2,
+            0
+          ],
+          [
+            3,
+            0
+          ]
+        ]
+      },
+      {
+        "inserts": [
+          "INSERT INTO accounts VALUES (11),(5)",
+          "INSERT INTO charges VALUES (11,8,'void'),(11,4,'paid'),(11,4,'paid'),(5,-6,'paid')"
+        ],
+        "expected": [
+          [
+            5,
+            -6
+          ],
+          [
+            11,
+            8
+          ]
+        ]
+      },
+      {
+        "inserts": [],
+        "expected": []
+      }
+    ]
+  }
+]

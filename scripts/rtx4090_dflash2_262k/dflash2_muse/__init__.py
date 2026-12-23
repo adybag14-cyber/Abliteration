@@ -1,5 +1,5 @@
 """Native SM89 Muse-Glimmer DFlash-2. Importing the package never probes a GPU."""
-__all__ = ["DFlash2Engine", "DFlash2SpeculativeDecoder", "TAPS", "pack_q4_linear_from_hf"]
+__all__ = ["DFlash2Engine", "DFlash2SpeculativeDecoder", "FastSuffixMatcher", "TAPS", "pack_q4_linear_from_hf"]
 
 
 def __getattr__(name):

@@ -7,6 +7,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifdef MUSE_DFLASH2_BINDINGS
+#include <optional>
+#include <cstring>
+#include <vector>
 #pragma warning(push)
 #pragma warning(disable: 4267) // PyTorch compiled_autograd headers
 #include <torch/extension.h>
@@ -24,6 +27,10 @@ using bf = __nv_bfloat16;
 using fp16 = __half;
 using U = unsigned;
 constexpr int D = 6656, F = 19968, V = 202048, W = 2048, STEPS = 15;
+constexpr int NODES = 32, GRAFT = 8, BLOCK = STEPS + 1;
+constexpr int PATH = 32;
+static_assert(PATH == NODES && PATH == 2 * BLOCK);
+static_assert(NODES==sizeof(U)*CHAR_BIT && GRAFT<=STEPS, "tree must fit one mask and graft one path");
 constexpr int GROUPS = D / 16, Q = 4096, KV = 1024, WIDTH = Q + 2 * KV;
 constexpr int SPLITS = 17, PART = 132, PARTIAL = SPLITS * 16 * 32 * PART;
 constexpr int TOP_SCRATCH = STEPS * 16 * 16;
@@ -31,7 +38,14 @@ static_assert(PARTIAL == 1148928 && TOP_SCRATCH == 3840);
 struct Weights { const uint8_t* q; const fp16 *scale, *offset; };
 struct Ring { bf *k, *v; };
 struct Candidates { int64_t* ids; float* values; };
-struct Tree { int64_t* tokens; uint16_t* masks; int *depths, *parents; };
+struct Tree { int64_t* tokens; void* masks; int *depths, *parents; bool narrow; };
+struct Graft { const int64_t* tokens; const int* length; int cap; };
+struct TipQuery {
+    int64_t spine[BLOCK];
+    int d15_node;
+    float mean_gap;
+};
+static_assert(sizeof(TipQuery)==136);
 struct Accepted {
     bf* taps;
     int* slots;
@@ -50,10 +64,11 @@ void finish(cudaStream_t, const bf*, const bf*, const bf*, bf*, const float*, bf
 void swiglu(cudaStream_t, const bf*, bf*);
 void scatter(cudaStream_t, int, const bf*, const float*, Ring, const int*, const int*, int, int);
 void attention(cudaStream_t, const bf*, const float*, const float*, Ring, const int*, bf*, float*);
-void topk(cudaStream_t, const bf*, Candidates, U*);
+void topk(cudaStream_t, const bf*, Candidates, U*, int, const int64_t*);
 void select_tree(cudaStream_t, const bf*, const bf*, const bf*, Candidates, const int64_t*,
-                 Tree, int, float, int, bool);
-void match(cudaStream_t, const int64_t*, const int64_t*, const int*, const bf*, Accepted, int);
+                 Tree, int, float, int, bool, Graft, TipQuery*);
+void apply_tip(cudaStream_t, int64_t*, int*, int*, int*, const int*, const int*, int, int);
+void match(cudaStream_t, const int64_t*, const int64_t*, const int*, const bf*, Accepted, int, int);
 
 #ifndef MUSE_DFLASH2_BINDINGS
 constexpr U ALL = 0xffffffffu;
@@ -560,7 +575,6 @@ void attention(cudaStream_t s, const bf* raw, const float* qw, const float* kw, 
 // BF16's sortable representation fits in the high word. The low word is
 // an inverted index so all reductions are exact unsigned maxima. Shards
 // cover consecutive IDs, and their lists are emitted in descending order.
-constexpr int SHARD = V/16;
 DEV U top_key(bf value, int local) {
     U u=__bfloat16_as_ushort(value);
     if (!(u & 0x7fffu)) u=0; // signed zero is a tie
@@ -575,16 +589,16 @@ DEV U warp_pick(const U (&keys)[N], U ceiling) {
     for (int i=0; i<N; ++i) best=max(best, keys[i]<ceiling ? keys[i] : 0u);
     return __reduce_max_sync(ALL,best);
 }
-__global__ __launch_bounds__(512) void topk_shards_kernel(const bf* logits, U* scratch) {
+template<int ITEMS>
+__global__ __launch_bounds__(512) void topk_shards_kernel(const bf* logits, U* scratch, int shard) {
     __shared__ U winners[16*16];
     int t=threadIdx.x, lane=t&31, base=(blockIdx.y*16+blockIdx.x);
-    logits+=base*SHARD;
-    constexpr int ITEMS=(SHARD+511)/512;
+    logits+=base*shard;
     U keys[ITEMS];
     #pragma unroll
     for (int j=0; j<ITEMS; ++j) {
         int k=j*512+t;
-        keys[j]=k<SHARD ? top_key(logits[k],k) : 0;
+        keys[j]=k<shard ? top_key(logits[k],k) : 0;
     }
     U ceiling=0xffffffffu;
     #pragma unroll 1
@@ -604,7 +618,8 @@ __global__ __launch_bounds__(512) void topk_shards_kernel(const bf* logits, U* s
         if (!lane) scratch[base*16+j]=ceiling;
     }
 }
-__global__ void topk_merge_kernel(const bf* logits, const U* scratch, Candidates out) {
+__global__ void topk_merge_kernel(const bf* logits, const U* scratch, Candidates out,
+                                  int vocab, const int64_t* hot_ids) {
     int lane=threadIdx.x, slot=blockIdx.x;
     scratch+=slot*256;
     U row[8];
@@ -621,14 +636,21 @@ __global__ void topk_merge_kernel(const bf* logits, const U* scratch, Candidates
         if (j==lane) item=(~ceiling)&0xffff;
     }
     if (lane<16) {
-        int token=(item>>4)*SHARD + ((~scratch[item])&0xffff);
-        out.ids[slot*16+lane]=token;
-        out.values[slot*16+lane]=float(logits[slot*V+token]);
+        // A shard may have fewer than 16 entries. Padding has rank zero,
+        // strictly below even BF16 -inf, and cannot win for vocab >= 16.
+        int token=(item>>4)*(vocab/16) + ((~scratch[item])&0xffff);
+        out.ids[slot*16+lane]=hot_ids ? hot_ids[token] : token;
+        out.values[slot*16+lane]=float(logits[slot*vocab+token]);
     }
 }
-void topk(cudaStream_t s, const bf* logits, Candidates out, U* scratch) {
-    topk_shards_kernel<<<dim3(16,STEPS),512,0,s>>>(logits,scratch);
-    topk_merge_kernel<<<STEPS,32,0,s>>>(logits,scratch,out);
+void topk(cudaStream_t s, const bf* logits, Candidates out, U* scratch,
+          int vocab, const int64_t* hot_ids) {
+    int shard=vocab/16;
+    dim3 grid(16,STEPS);
+    if (shard<=4*512) topk_shards_kernel<4><<<grid,512,0,s>>>(logits,scratch,shard);
+    else if (shard<=8*512) topk_shards_kernel<8><<<grid,512,0,s>>>(logits,scratch,shard);
+    else topk_shards_kernel<(V/16+511)/512><<<grid,512,0,s>>>(logits,scratch,shard);
+    topk_merge_kernel<<<STEPS,32,0,s>>>(logits,scratch,out,vocab,hot_ids);
 }
 
 // Products of two normal BF16 codebook/gate values carry at most 16
@@ -662,11 +684,12 @@ DEV int first16(bool match) {
 // edge zero share the anchor. Each codebook row is read just once per edge.
 __global__ __launch_bounds__(256,3) void selector_lattice_tree_kernel(
         const bf* gate, const bf* prev, const bf* next, Candidates cand, const int64_t* anchor,
-        Tree out, int budget, float tau, int branch, bool linear) {
+        Tree out, int budget, float tau, int branch, bool linear, Graft graft, TipQuery* tip) {
     __shared__ __align__(8) float scores[STEPS][16][16];
     int t=threadIdx.x, warp=t>>5, lane=t&31;
     int64_t seed=*anchor;
-    for (int e=warp; e<budget-1; e+=8) {
+    int edges=min(STEPS,budget-1);
+    for (int e=warp; e<edges; e+=8) {
         int r=lane>>2, c=lane&3;
         int64_t p0=e ? cand.ids[(e-1)*16+r] : seed;
         int64_t p1=e ? cand.ids[(e-1)*16+r+8] : seed;
@@ -693,7 +716,7 @@ __global__ __launch_bounds__(256,3) void selector_lattice_tree_kernel(
     __syncthreads();
     int c=lane&15;
     if (!linear) {
-        for (int e=0; e<budget-1; ++e) {
+        for (int e=0; e<edges; ++e) {
             int p=t>>4;
             float x=scores[e][p][c];
             x=(x-max_warp<16>(x))/tau;
@@ -703,68 +726,149 @@ __global__ __launch_bounds__(256,3) void selector_lattice_tree_kernel(
         __syncthreads();
     }
     if (warp) return;
-    if (!lane) {
-        out.tokens[0]=seed; out.parents[0]=-1; out.depths[0]=0; out.masks[0]=1;
+    // One node per lane. Reserve the suffix, then resume the same frontier
+    // for each slot reclaimed by matching an existing (parent, token) edge.
+    int length=graft.cap ? min(graft.cap,max(0,*graft.length)) : 0;
+    int suffix=0;
+    if (length) {
+        int64_t id=lane<length ? graft.tokens[lane] : 0;
+        U invalid=__ballot_sync(ALL,uint64_t(id)>=V);
+        if (invalid) length=__ffs(int(invalid))-1;
+        suffix=int(id);
     }
-    if (linear) {
-        int p=0;
-        for (int n=1; n<budget; ++n) {
-            float x=scores[n-1][p][c];
-            p=first16(x==max_warp<16>(x));
-            if (!lane) {
-                out.tokens[n]=cand.ids[(n-1)*16+p]; out.parents[n]=n-1;
-                out.depths[n]=n; out.masks[n]=uint16_t((1u<<(n+1))-1);
+    int matched=0, tail=0, n=1;
+    int cap=(linear || branch==1) ? min(BLOCK,budget) : budget;
+    int limit=min(cap,budget-length);
+    int depth=0, pred=0, parent=-1, used=0, last=0, pick=0;
+    U mask=1u<<lane;
+    double path=0., key=-CUDART_INF;
+    int64_t token;
+    for (;;) {
+        if (linear) {
+            int p=__shfl_sync(ALL,pred,n-1);
+            for (; n<limit; ++n) {
+                float x=scores[n-1][p][c];
+                p=first16(x==max_warp<16>(x));
+                if (lane==n) {
+                    pred=p; parent=n-1; depth=n; mask=(2u<<n)-1u;
+                }
+            }
+        } else {
+            // Refresh only the new node and the previous winner, one per
+            // half-warp. All 32 cached keys participate in the parent pop.
+            for (; n<limit; ++n) {
+                int src=lane<16 ? n-1 : last;
+                int e=__shfl_sync(ALL,depth,src);
+                int p=__shfl_sync(ALL,pred,src);
+                int taken=__shfl_sync(ALL,used,src);
+                // Never read a sixteenth edge. Keep an unused column ahead
+                // of every used column even if a tiny tau overflows a logit.
+                float x=fmaxf(scores[min(e,STEPS-1)][p][c],-CUDART_MAX_NORMAL_F);
+                if (taken&(1<<c)) x=-CUDART_INF_F;
+                float best=max_warp<16>(x);
+                int idx=first16(x==best);
+                int half_lane=(lane==last && n>1) ? 16 : 0;
+                float score=__shfl_sync(ALL,best,half_lane);
+                int child=__shfl_sync(ALL,idx,half_lane);
+                if (lane==n-1 || lane==last) {
+                    pick=child;
+                    key=depth<STEPS && __popc(used)<branch ? path+double(score) : -CUDART_INF;
+                }
+                double win=key;
+                #pragma unroll
+                for (int i=16; i; i/=2) win=fmax(win,__shfl_xor_sync(ALL,win,i));
+                last=__ffs(int(__ballot_sync(ALL,key==win)))-1;
+                int chosen=__shfl_sync(ALL,pick,last);
+                int d=__shfl_sync(ALL,depth,last)+1;
+                U bits=__shfl_sync(ALL,mask,last)|(1u<<n);
+                if (lane==last) used|=1<<chosen;
+                if (lane==n) {
+                    path=win; pred=chosen; depth=d; mask=bits; parent=last;
+                }
             }
         }
-        return;
-    }
-
-    // One cached frontier maximum per parent in lanes 0..15. At each pop
-    // only that parent and the newly inserted node need a new child search.
-    // The two half-warps do these searches together. Earlier parents win ties.
-    int depth=0, pred=0, used=0, mask=1, last=0, pick=0;
-    double path=0., key=-CUDART_INF;
-    for (int n=1; n<budget; ++n) {
-        int src=lane<16 ? n-1 : last;
-        int e=__shfl_sync(ALL,depth,src);
-        int p=__shfl_sync(ALL,pred,src);
-        int taken=__shfl_sync(ALL,used,src);
-        float x=scores[e][p][c];
-        if (taken&(1<<c)) x=-CUDART_INF_F;
-        float best=max_warp<16>(x);
-        int idx=first16(x==best);
-        int half_lane=(lane==last && n>1) ? 16 : 0;
-        float score=__shfl_sync(ALL,best,half_lane);
-        int child=__shfl_sync(ALL,idx,half_lane);
-        if (lane==n-1 || lane==last) {
-            pick=child;
-            key=__popc(used)<branch ? path+double(score) : -CUDART_INF;
+        token=lane==0 ? seed : (lane<n ? cand.ids[(depth-1)*16+pred] : 0);
+        if (matched==length) break;
+        while (matched<length) {
+            int want=__shfl_sync(ALL,suffix,matched);
+            U hit=__ballot_sync(ALL,parent==tail && token==want);
+            if (!hit) break;
+            tail=__ffs(int(hit))-1;
+            ++matched;
         }
-        double win=key;
-        #pragma unroll
-        for (int i=8; i; i/=2) win=fmax(win,__shfl_xor_sync(ALL,win,i));
-        win=__shfl_sync(ALL,win,0);
-        last=max(0,__ffs(int(__ballot_sync(ALL,key==win)))-1);
-        int chosen=__shfl_sync(ALL,pick,last);
-        int d=__shfl_sync(ALL,depth,last)+1;
-        int bits=__shfl_sync(ALL,mask,last)|(1<<n);
-        if (lane==last) used|=1<<chosen;
-        if (lane==n) {
-            path=win; pred=chosen; depth=d; mask=bits;
-            out.tokens[n]=cand.ids[(d-1)*16+chosen]; out.parents[n]=last;
-            out.depths[n]=d; out.masks[n]=uint16_t(bits);
+        limit=min(cap,budget-length+matched);
+        if (limit==n) break;
+    }
+    // No child of tail has the first missing token. Each later suffix
+    // token has a brand-new parent, so no sibling can be duplicated.
+    if (matched<length) {
+        U ancestors=__shfl_sync(ALL,mask,tail);
+        int offset=lane-n, step=matched+offset;
+        int id=__shfl_sync(ALL,suffix,step&31);
+        if (offset>=0 && step<length && step<STEPS) {
+            parent=offset ? lane-1 : tail;
+            depth=step+1;
+            token=id;
+            mask=ancestors | ((ALL<<n) & (ALL>>(31-lane)));
+        }
+    }
+    // A strictly linear lattice ends at depth 15. Extra rows are isolated
+    // self-only padding, just like rows beyond a non-native verifier budget.
+    if (lane<budget) {
+        out.tokens[lane]=token; out.parents[lane]=parent; out.depths[lane]=depth;
+        if (out.narrow) static_cast<uint16_t*>(out.masks)[lane]=uint16_t(mask);
+        else static_cast<U*>(out.masks)[lane]=mask;
+    }
+    if (tip) {
+        // topk_merge emits successive maxima, so columns 0 and 1 are the top two.
+        float gap=lane<STEPS ? cand.values[lane*16]-cand.values[lane*16+1] : 0.f;
+        float total=sum_warp<16>(gap);
+        U hits=__ballot_sync(ALL,lane<budget && depth==STEPS);
+        int d15=__ffs(int(hits))-1;
+        if (hits) {
+            U anc=__shfl_sync(ALL,mask,d15);
+            // Exactly one ancestor at each depth, including root and tip.
+            if ((anc>>lane)&1u) tip->spine[depth]=token;
+        }
+        if (!lane) {
+            tip->d15_node=d15;
+            tip->mean_gap=total/STEPS;
         }
     }
 }
 void select_tree(cudaStream_t s, const bf* gate, const bf* prev, const bf* next, Candidates cand,
-                 const int64_t* anchor, Tree tree, int budget, float tau, int branch, bool linear) {
-    selector_lattice_tree_kernel<<<1,256,0,s>>>(gate,prev,next,cand,anchor,tree,budget,tau,branch,linear);
+                 const int64_t* anchor, Tree tree, int budget, float tau, int branch, bool linear,
+                 Graft graft, TipQuery* tip) {
+    selector_lattice_tree_kernel<<<1,256,0,s>>>(gate,prev,next,cand,anchor,tree,budget,tau,branch,linear,graft,tip);
+}
+
+// All parents precede their children. Keeping d15 preserves its complete
+// ancestry, and the lattice has no children at depth 16 to collide with.
+__global__ __launch_bounds__(32) void apply_tip_graft_kernel(
+        int64_t* tokens, int* masks, int* depths, int* parents,
+        const int* tip_tokens, const int* tip_len, int d15, int budget) {
+    int length=min(min(*tip_len,BLOCK),budget-1-d15);
+    if (length<=0 || d15<STEPS || depths[d15]!=STEPS) return;
+    int lane=threadIdx.x, keep=budget-length;
+    if (lane>=keep && lane<budget) {
+        int off=lane-keep;
+        U anc=U(masks[d15]);
+        U tail=(ALL<<keep) & (ALL>>(31-lane));
+        tokens[lane]=tip_tokens[off];
+        parents[lane]=off ? lane-1 : d15;
+        depths[lane]=BLOCK+off;
+        masks[lane]=int(anc|tail);
+    }
+}
+void apply_tip(cudaStream_t s, int64_t* tokens, int* masks, int* depths, int* parents,
+               const int* tip_tokens, const int* tip_len, int d15, int budget) {
+    apply_tip_graft_kernel<<<1,32,0,s>>>(tokens,masks,depths,parents,tip_tokens,tip_len,d15,budget);
 }
 
 // The path has one emitted successor per consumed input, including the
 // correction (or bonus) at its last node. A separate grid gathers the taps.
 __global__ void match_path_kernel(const int64_t* preds, const int64_t* toks, const int* parents,
-                                   Accepted out, int budget) {
+                                   Accepted out, int budget, int max_emit) {
     int t=threadIdx.x, cur=0, n=0, parent=t<budget ? parents[t] : -1;
     int64_t token=t<budget ? toks[t] : -1, pred=t<budget ? preds[t] : -1;
     int64_t next;
@@ -773,7 +877,7 @@ __global__ void match_path_kernel(const int64_t* preds, const int64_t* toks, con
         if (t==n) { out.slots[n]=cur; out.emitted[n]=next; }
         ++n;
         cur=__ffs(int(__ballot_sync(ALL,parent==cur && token==next)))-1;
-    } while (cur>=0 && n<budget);
+    } while (cur>=0 && n<max_emit && n<PATH);
     if (!t) {
         int pos=*out.context;
         *out.start=pos;
@@ -789,15 +893,113 @@ __global__ void gather_taps_kernel(const uint4* taps, Accepted out) {
         reinterpret_cast<uint4*>(out.taps)[row*WIDTH4+i]=taps[out.slots[row]*WIDTH4+i];
 }
 void match(cudaStream_t s, const int64_t* preds, const int64_t* toks, const int* parents,
-           const bf* taps, Accepted out, int budget) {
-    match_path_kernel<<<1,32,0,s>>>(preds,toks,parents,out,budget);
-    gather_taps_kernel<<<dim3((5*D/8+255)/256,budget),256,0,s>>>(reinterpret_cast<const uint4*>(taps),out);
+           const bf* taps, Accepted out, int budget, int max_emit) {
+    int rows=budget<max_emit ? budget : max_emit;
+    match_path_kernel<<<1,NODES,0,s>>>(preds,toks,parents,out,budget,rows);
+    gather_taps_kernel<<<dim3((5*D/8+255)/256,rows),256,0,s>>>(
+        reinterpret_cast<const uint4*>(taps),out);
 }
 
 
 #else // MUSE_DFLASH2_BINDINGS
 using T = const at::Tensor&;
+using OptionalTensor = const std::optional<at::Tensor>&;
 using Shape = std::initializer_list<int64_t>;
+
+// Host only. Four flat hash tables store continuation positions. Resolve
+// collisions against the actual history, including any leading zero IDs.
+// No per-key allocation or pointer chasing on long prompts.
+class SuffixIndex {
+    std::vector<int> history;
+    std::vector<U> positions;
+    U capacity=0;
+
+    // Visit the requested suffixes in order of increasing length. The hash
+    // adds one older token per step and is identical for insert and lookup.
+    template<class Visit>
+    void probe(const int* stop, size_t size, int min_n, int max_n, Visit visit) const {
+        uint64_t hash=0;
+        for (int n=1; n<=max_n && size_t(n)<=size; ++n) {
+            hash=(hash ^ U(*(stop-n)+1))*0x9e3779b97f4a7c15ull;
+            if (n<min_n) continue;
+            size_t base=size_t(n-3)*capacity;
+            const U* table=positions.data()+base;
+            U slot=U(hash>>32) & (capacity-1);
+            while (table[slot] && std::memcmp(stop-n,history.data()+table[slot]-n,n*sizeof(int)))
+                slot=(slot+1)&(capacity-1);
+            visit(n,base+slot);
+        }
+    }
+public:
+    explicit SuffixIndex(const std::vector<int>& prompt) {
+        history.reserve(prompt.size()+4096);
+        extend(prompt);
+    }
+    void extend(const std::vector<int>& tokens) {
+        for (int id : tokens) TORCH_CHECK(unsigned(id)<V,"suffix token outside vocabulary");
+        U begin=U(history.size());
+        TORCH_CHECK(begin+tokens.size()+4096<=(1u<<29),"suffix tables exceed 32-bit addressing");
+        history.insert(history.end(),tokens.begin(),tokens.end());
+        if (!capacity || capacity<2*history.size()) {
+            capacity=8192;
+            while (capacity<2*(history.size()+4096)) capacity*=2;
+            positions.assign(size_t(4)*capacity,0);
+            begin=0;
+        }
+        // Index only positions whose next token is known, never the live suffix.
+        for (U end=std::max(3u,begin); end<history.size(); ++end)
+            probe(history.data()+end,end,3,6,[&](int, size_t slot) { positions[slot]=end; });
+    }
+    std::vector<int> match(int limit) const {
+        TORCH_CHECK(limit>=0 && limit<=GRAFT,"invalid suffix length");
+        if (!limit || history.size()<5) return {};
+        size_t start=0;
+        probe(history.data()+history.size(),history.size(),4,6,[&](int, size_t slot) {
+            if (positions[slot]) start=positions[slot];
+        });
+        if (!start) return {};
+        return {history.begin()+start,history.begin()+std::min(history.size(),start+limit)};
+    }
+    std::vector<int64_t> match_after(const std::vector<int64_t>& extra, int max_len,
+                                     int min_n=3, int max_n=6) const {
+        TORCH_CHECK(max_len>=0 && min_n>=3 && min_n<=max_n && max_n<=6,
+                    "expected max_len >= 0 and 3 <= min_n <= max_n <= 6");
+        // Only these keys can be newer than the index. Include the last
+        // committed tokens so a key may straddle the history/extra boundary.
+        size_t prefix=std::min(history.size(),size_t(max_n));
+        size_t base=history.size()-prefix;
+        std::vector<int> window;
+        window.reserve(prefix+extra.size());
+        window.insert(window.end(),history.begin()+base,history.end());
+        for (int64_t token : extra) {
+            TORCH_CHECK(uint64_t(token)<V,"suffix token outside vocabulary");
+            window.push_back(int(token));
+        }
+        size_t total=history.size()+extra.size(), start=0;
+        if (!max_len || total<=size_t(min_n)) return {};
+        const int* stop=window.data()+window.size();
+        probe(stop,window.size(),min_n,max_n,[&](int n, size_t slot) {
+            // A longer hit replaces a shorter one. At equal length the first
+            // local hit wins, including overlapping repeats within the draft.
+            size_t first=std::max(prefix,size_t(n));
+            for (size_t end=window.size(); end>first; ) {
+                --end;
+                if (!std::memcmp(stop-n,window.data()+end-n,n*sizeof(int))) {
+                    start=base+end;
+                    return;
+                }
+            }
+            if (positions[slot]) start=positions[slot];
+        });
+        if (!start) return {};
+        size_t count=std::min(size_t(max_len),total-start);
+        std::vector<int64_t> result;
+        result.reserve(count);
+        for (size_t i=start; i<start+count; ++i)
+            result.push_back(i<history.size() ? history[i] : extra[i-history.size()]);
+        return result;
+    }
+};
 
 // Check CPU-visible metadata only. Graph replay never re-enters these bindings.
 class Args {
@@ -932,36 +1134,74 @@ void dflash2_swa_bidir_attn(T raw, T qw, T kw, T k, T v, T ctx, T out, T partial
               a.i(ctx),a.b(out,{16,Q}),buf);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void topk16_vocab(T logits, T ids, T vals, T scratch) {
+void topk16_vocab(T logits, T ids, T vals, T scratch, std::optional<int> vocab_size,
+                  OptionalTensor hot_vocab_ids_opt) {
     Args a(logits);
+    TORCH_CHECK(logits.dim()==2 && logits.size(1)>=16 && logits.size(1)<=V &&
+                logits.size(1)%16==0 && (!vocab_size || *vocab_size==logits.size(1)),
+                "expected 15 rows and a vocabulary in 16..202048 divisible by 16");
+    int vocab=int(logits.size(1));
     auto dtype=scratch.scalar_type();
     TORCH_CHECK((dtype==at::kInt || dtype==at::kUInt32 || dtype==at::kFloat) &&
                 scratch.numel()>=TOP_SCRATCH,"topk scratch requires at least ",TOP_SCRATCH," 32-bit words");
-    topk(a.stream,a.b(logits,{STEPS,V}),a.cand(ids,vals),static_cast<U*>(a.data(scratch,dtype,4,{})));
+    topk(a.stream,a.b(logits,{STEPS,vocab}),a.cand(ids,vals),
+         static_cast<U*>(a.data(scratch,dtype,4,{})),vocab,
+         hot_vocab_ids_opt ? a.l(*hot_vocab_ids_opt,{vocab}) : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void selector_lattice_tree(T gate, T prev, T next, T ids, T values, T anchor,
                            T tokens, T masks, T depths, T parents, int budget, float tau,
-                           int branch, bool linear) {
+                           int branch, bool linear, OptionalTensor graft_tokens,
+                           OptionalTensor graft_len_gpu, int max_graft, OptionalTensor tip_query) {
     Args a(gate);
-    TORCH_CHECK(budget>=1 && budget<=16 && branch>=1 && branch<=16 &&
-                tau>0.f && std::isfinite(tau),"invalid tree parameters");
-    Tree tree{a.l(tokens,{16}),static_cast<uint16_t*>(a.data(masks,at::kUInt16,2,{16})),
-              a.i(depths,16),a.i(parents,16)};
+    TORCH_CHECK(budget>=1 && budget<=NODES && branch>=1 && branch<=16 &&
+                max_graft>=0 && max_graft<=GRAFT && tau>0.f && std::isfinite(tau),
+                "invalid tree parameters");
+    bool narrow=masks.scalar_type()==at::kUInt16;
+    TORCH_CHECK(!narrow || budget<=16,"budgets above 16 require int32 masks");
+    auto capacity=[budget](T x) {
+        int size=rows(x,NODES);
+        TORCH_CHECK(size>=budget,"tree output smaller than budget");
+        return size;
+    };
+    Tree tree{a.l(tokens,{capacity(tokens)}),
+              a.data(masks,narrow ? at::kUInt16 : at::kInt,narrow ? 2 : 4,{capacity(masks)}),
+              a.i(depths,capacity(depths)),a.i(parents,capacity(parents)),narrow};
+    Graft graft{};
+    if (max_graft && budget>=20) {
+        TORCH_CHECK(graft_tokens && graft_len_gpu,"grafting requires tokens and length buffers");
+        graft={a.l(*graft_tokens,{GRAFT}),a.i(*graft_len_gpu),max_graft};
+    }
+    TORCH_CHECK(!tip_query || (budget>=20 && !narrow),"tip query requires budget >= 20 and int32 masks");
+    auto tip=tip_query ? reinterpret_cast<TipQuery*>(a.l(*tip_query,{BLOCK+1})) : nullptr;
     select_tree(a.stream,a.b(gate,{STEPS,256}),a.b(prev,{V,256}),a.b(next,{V,256}),
-                a.cand(ids,values),a.l(anchor),tree,budget,tau,branch,linear);
+                a.cand(ids,values),a.l(anchor),tree,budget,tau,branch,linear,graft,tip);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void apply_tip_graft(T tokens, T masks, T depths, T parents, T tip_tokens, T tip_len,
+                     int d15_node, int budget) {
+    Args a(tokens);
+    TORCH_CHECK(budget>=20 && budget<=NODES && d15_node>=-1 && d15_node<budget,
+                "invalid tip graft parameters");
+    apply_tip(a.stream,a.l(tokens,{NODES}),a.i(masks,NODES),a.i(depths,NODES),
+              a.i(parents,NODES),a.i(tip_tokens,BLOCK),a.i(tip_len),d15_node,budget);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void match_and_gather_taps(T preds, T toks, T parents, T taps, T inject, T slots,
-                           T emitted, T count, T anchor, T pos, T ctx, int budget) {
+                           T emitted, T count, T anchor, T pos, T ctx, int budget,
+                           std::optional<int> max_emit) {
     Args a(preds);
-    int m=rows(preds,16), n=rows(toks,16), p=rows(parents,16);
+    int m=rows(preds,NODES), n=rows(toks,NODES), p=rows(parents,NODES);
     TORCH_CHECK(budget>=1 && budget<=m && budget<=n && budget<=p &&
                 pos.data_ptr()!=ctx.data_ptr() && taps.data_ptr()!=inject.data_ptr(),
                 "invalid match budget or aliasing");
-    Accepted out{a.b(inject,{16,5,D}),a.i(slots,16),a.l(emitted,{16}),a.i(count),
+    // Standalone callers can still supply the original 16-row output buffers.
+    int capacity=rows(inject,PATH), limit=max_emit.value_or(capacity);
+    TORCH_CHECK((capacity==BLOCK || capacity==PATH) && limit>=1 && limit<=capacity,
+                "invalid accepted path capacity or max_emit");
+    Accepted out{a.b(inject,{capacity,5,D}),a.i(slots,capacity),a.l(emitted,{capacity}),a.i(count),
                  a.l(anchor),a.i(pos),a.i(ctx)};
-    match(a.stream,a.l(preds,{m}),a.l(toks,{n}),a.i(parents,p),a.b(taps,{m,5,D}),out,budget);
+    match(a.stream,a.l(preds,{m}),a.l(toks,{n}),a.i(parents,p),a.b(taps,{m,5,D}),out,budget,limit);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 #endif
@@ -975,6 +1215,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("PART")=PART;
     m.attr("ATTN_PARTIAL_FLOATS")=PARTIAL;
     m.attr("TOPK_SCRATCH_WORDS")=TOP_SCRATCH;
+    // Bench scripts may load both dflash2_cuda and dflash2_muse.dflash2_cuda.
+    if (auto existing=pybind11::detail::get_type_handle(typeid(SuffixIndex),false)) {
+        m.attr("_SuffixIndex")=existing;
+    } else {
+        pybind11::class_<SuffixIndex>(m,"_SuffixIndex",pybind11::module_local())
+            .def(pybind11::init<const std::vector<int>&>())
+            .def("extend",&SuffixIndex::extend)
+            .def("match",&SuffixIndex::match)
+            .def("match_after",&SuffixIndex::match_after,arg("extra"),arg("max_len")=16,
+                 arg("min_n")=3,arg("max_n")=6);
+    }
     m.def("w4a16_q4_gemm",&w4a16_q4_gemm);
     m.def("w4a16_q4_gemm_b1",&w4a16_q4_gemm);
     m.def("bf16_projection",&bf16_projection);
@@ -989,15 +1240,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("inject_kv_scatter",&inject_kv_scatter);
     m.def("inject_kv_scatter_host",&inject_kv_scatter_host);
     m.def("dflash2_swa_bidir_attn",&dflash2_swa_bidir_attn);
-    m.def("topk16_vocab",&topk16_vocab);
+    m.def("topk16_vocab",&topk16_vocab,arg("logits"),arg("ids"),arg("vals"),arg("scratch"),
+          arg("vocab_size")=pybind11::none(),arg("hot_vocab_ids_opt")=pybind11::none());
     m.def("selector_lattice_tree",&selector_lattice_tree,arg("gate"),arg("sel_prev"),arg("sel_next"),
           arg("cand_ids"),arg("unary_vals"),arg("anchor_gpu"),arg("out_toks"),arg("out_masks"),
           arg("out_depths"),arg("out_parents"),arg("budget")=16,arg("tau")=2.f,
-          arg("max_branch")=8,arg("linear_only")=false);
+          arg("max_branch")=8,arg("linear_only")=false,arg("graft_tokens")=pybind11::none(),
+          arg("graft_len_gpu")=pybind11::none(),arg("max_graft")=0,arg("tip_query")=pybind11::none());
+    m.def("apply_tip_graft",&apply_tip_graft,arg("tokens"),arg("masks_i32"),arg("depths"),arg("parents"),
+          arg("tip_tokens"),arg("tip_len_i32"),arg("d15_node_i32"),arg("budget"));
     m.def("match_and_gather_taps",&match_and_gather_taps,arg("target_preds"),arg("prop_toks"),
           arg("prop_parents"),arg("target_taps"),arg("out_inject_taps"),arg("out_slots"),
           arg("out_emitted"),arg("out_acc_len"),arg("out_new_anchor"),arg("out_inject_pos"),
-          arg("ctx_len_gpu"),arg("budget")=16);
+          arg("ctx_len_gpu"),arg("budget")=16,arg("max_emit")=pybind11::none());
 }
 #endif
 
