@@ -71,17 +71,29 @@ def audit(binary, env, data):
     required = ("w4a16_q4_gemm_kernelILi128", "w4a16_q4_gemm_kernelILi256",
                 "bf16_projection_kernel", "dflash2_swa_bidir_attn_kernel",
                 "selector_lattice_tree_kernel")
-    seen = set()
+    seen, audited = set(), set()
     for body in dump.split("Function : ")[1:]:
         name = body.partition("\n")[0].strip()
+        if name in audited or name not in data:
+            raise RuntimeError(f"Unexpected SASS function {name}")
+        audited.add(name)
         stats = data[name]
         stats.update(streaming_loads=body.count("LDG.E.EF.128"),
+                     vector_loads=len(re.findall(r"\bLDG(?:\.\w+)*\.128\b", body)),
+                     vector_stores=len(re.findall(r"\bSTG(?:\.\w+)*\.128\b", body)),
                      bf16_mma=body.count("HMMA.16816.F32.BF16"),
                      async_copies=body.count("LDGSTS."), shared_matrix_loads=body.count("LDSM."),
                      local_loads=len(re.findall(r"\bLDL\b", body)),
                      local_stores=len(re.findall(r"\bSTL\b", body)))
         if stats["local_loads"] or stats["local_stores"]:
             raise RuntimeError(f"Local-memory traffic in {name}")
+        if "topk_shards_kernelILi25E" in name and stats["streaming_loads"] < 3:
+            raise RuntimeError("Expected three vectorized full-vocabulary loads")
+        if "gpu_tip31_graft_kernel" in name and not stats["vector_loads"]:
+            raise RuntimeError("Missing vectorized history scan")
+        if "grouped_conv_prepare_kernel" in name and not (
+                stats["vector_loads"] >= 4 and stats["vector_stores"]):
+            raise RuntimeError("Missing vectorized grouped convolution")
         for op in required:
             if op in name:
                 if not stats["bf16_mma"] or ("selector" not in op and not stats["streaming_loads"]):
@@ -92,11 +104,12 @@ def audit(binary, env, data):
                     raise RuntimeError("Missing attention matrix loads")
                 print(f"SASS {name} {stats}", flush=True)
                 seen.add(op)
-    if seen != set(required) or not all("bf16_mma" in r for r in data.values()):
+    if seen != set(required) or audited != data.keys():
         raise RuntimeError("Incomplete SASS coverage")
     for kernel in ("topk_shards_kernelILi4E", "topk_shards_kernelILi8E",
                    "topk_shards_kernelILi25E", "topk_merge_kernel", "match_path_kernel",
-                   "gather_taps_kernel", "apply_tip_graft_kernel", "gpu_tip31_graft_kernel"):
+                   "gather_taps_kernel", "apply_tip_graft_kernel", "gpu_tip31_graft_kernel",
+                   "grouped_conv_prepare_kernel", "rms_kernelILb1E"):
         if not any(kernel in name for name in data):
             raise RuntimeError(f"Missing SM89 kernel {kernel}")
 
@@ -169,6 +182,8 @@ assert os.environ['CUDA_VISIBLE_DEVICES'] == '-1' and not torch.cuda.is_initiali
 import {MODULE} as ext
 assert pathlib.Path(ext.__file__).resolve() == pathlib.Path({out.name!r}).resolve()
 assert all(callable(getattr(ext, fn)) for fn in {EXPORTS!r})
+assert ext.HIST_CAP == 16384
+assert ext.STOP_WORDS == 3 + (202048 + 31) // 32
 assert ext._SuffixIndex([1,2,3,4,9,1,2,3,4]).match(1) == [9]
 assert ext._SuffixIndex([]).match_after([1,2,3,7,1,2,3], max_len=1) == [7]
 assert not torch.cuda.is_initialized()

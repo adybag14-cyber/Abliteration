@@ -27,6 +27,8 @@ EXPORTS = (
     "prefill_write_q4_kv_b1", "gather_262k_b1", "residual_norm_quant_m_b1",
     "swiglu_quant_m_b1", "softcap_argmax_m_b1", "kv_commit_262k_b1",
     "kv_commit_262k_gpu_b1", "set_imma_small_n_warps", "get_imma_small_n_warps",
+    "set_imma_v6_config", "get_imma_v6_config",
+    "set_imma_down_warps", "get_imma_down_warps",
 )
 
 
@@ -68,8 +70,27 @@ def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
     attention = {}
     softcap = []
     found = set()
+    rows = set()
     for body in sass.split("Function : ")[1:]:
         name = body.partition("\n")[0].strip()
+        match = re.search(r"(residual|embedding|swiglu|finish_down)_kernelILi(\d+)E(?:Lb([01])E)?", name)
+        if match:
+            kind, m, capture = match[1], int(match[2]), match[3] == "1"
+            rows.add((kind, m, capture))
+            if kind in ("residual", "embedding"):
+                if body.count("LDG.E.128") < (8 if kind == "residual" else 4):
+                    raise RuntimeError(f"Missing vector norm weights in {name}")
+            elif kind == "swiglu" and body.count("LDG.E.64") != 10:
+                raise RuntimeError(f"Unexpected SwiGLU gate/up loads in {name}")
+            elif kind == "finish_down" and (body.count("FFMA") != 6 or "ATOM" in body):
+                raise RuntimeError(f"Expected three ordered FP32 pair updates in {name}")
+        match = re.search(r"merge_gated_quant_kernelILb([01])E", name)
+        if match:
+            save = match[1] == "1"
+            rows.add(("merge", 0, save))
+            if (body.count("STG.E.64") != int(save) or body.count("LDG.E.128") != 4
+                    or body.count("SHFL.IDX") != 8 or "MUFU.EX2" not in body):
+                raise RuntimeError(f"Unexpected fused attention merge loads, broadcasts or stores in {name}")
         match = re.search(r"attention_(global_q4|swa_ring)_tree_m_b1_kernelILi(\d+)E", name)
         if match:
             kind, stage = match[1], int(match[2])
@@ -112,12 +133,14 @@ def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
             continue
         loads = body.count("LDG.E.EF.128")
         dots = body.count("IDP.4A.U8.S8")
-        shape = re.search(r"gem([vm])_kernelILi(\d+)ELi(\d+)E(?:Li(\d+)E)?", name)
+        shape = re.search(r"gem([vm])_kernelILi(\d+)ELi(\d+)E(?:Li(\d+)E)?(?:Lb([01])ELb([01])E)?", name)
         if not shape:
             raise RuntimeError(f"Could not identify projection shape in {name}")
         k = int(shape[2])
         m = int(shape[3]) if shape[1] == "m" else 1
         warps = int(shape[4]) if m in IMMA_M else int(shape[3]) if m == 1 else 4
+        prefetch = shape[5] == "1"
+        split = shape[6] == "1"
         # CUDA 13.1 cuobjdump prints IMMA.16832.S8.S8 with implicit S32.
         # Independently require explicit S32 inputs/outputs in this PTX entry.
         ops = re.findall(r"\bIMMA\.16832\.(?:S32\.)?S8\.S8(?=\s)", body)
@@ -127,26 +150,44 @@ def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
         codes = body.count("LDGSTS.E.BYPASS.128")
         shared = body.count("LDS.128")
         sums = len(re.findall(r"\bLDGSTS\.E\s", body)) if m in IMMA_M else body.count("LDGSTS.E.64")
-        if loads < 1 or (m > 1 and (loads != 2 or not codes or not sums or not shared)):
+        if loads < 1 or (m > 1 and (loads != (4 if prefetch else 2) or not codes or not sums or not shared)):
             raise RuntimeError(f"Missing streaming or activation staging instructions in {name}")
         if m in IMMA_M:
+            # The loop with lookahead has two prologue loads plus two guarded
+            # next-group loads. Both pairs must precede the first MMA.
+            if body.partition("IMMA.")[0].count("LDG.E.EF.128") != loads:
+                raise RuntimeError(f"Late weight issue in {name}")
+            outputs = 2 * ((m + 7) // 8)
+            # Split-K stores one corrected operand per suffix group plus a
+            # prefix. PTXAS may share correction FMAs between the two paths.
             if (mma != passes * 8 or mma != body.count("IMMA.") or dots
                     or entries.get(name, "").count(IMMA_PTX) != mma
-                    or ffma != 4 * ((m + 7) // 8)):
+                    or not (2 * outputs <= ffma <= (2 + split) * outputs)
+                    or (split and body.count("STG.E.64") != outputs)):
                 raise RuntimeError(f"Unexpected IMMA/S32 or correction counts in {name}: {mma}/{ffma}")
         elif body.count("IMMA.") or dots != loads * 8 * m or (m > 1 and ffma != 4):
             raise RuntimeError(f"Unexpected IDP.4A.U8.S8 / FFMA counts in {name}: {dots}/{ffma}")
-        found.add((m, k, warps))
+        found.add((m, k, warps, prefetch, split))
         variants.append(dict(name=name, m=m, k=k, warps=warps, streaming_loads=loads, mixed_dp4a=dots,
+                             prefetch_w=prefetch, down_split_k=2 if split else 1,
                              imma_s32=mma, imma_opcode=ops[0] if mma else None, fp32_fma=ffma,
                              candidate_passes=passes, async_code_copies=codes,
                              async_sum_copies=sums, shared_loads=shared))
-    expected = {(m, k, w) for m in DP4A_M + IMMA_M for k in (4096, 6656, 19968)
-                for w in ((1, 2, 4) if m in IMMA_M else (8,) if m == 1 else (4,))}
-    expected.add((1, 6656, 4))
+    expected = {(m, k, 8 if m == 1 else 4, False, False)
+                for m in DP4A_M for k in (4096, 6656, 19968)}
+    expected.add((1, 6656, 4, False, False))
+    expected.update((m, k, w, prefetch, split) for m in IMMA_M for k in (4096, 6656, 19968)
+                    for w in ((1, 2, 4, 8) if k == 6656 else (1, 2, 4))
+                    for prefetch in (False, True) for split in ((False, True) if k == 19968 else (False,)))
     if found != expected or len(variants) != len(expected):
-        raise RuntimeError(f"Expected 4 GEMV, 9 DP4A GEMM and 45 IMMA GEMM, got {len(variants)}")
-    print("SASS LDG.E.EF.128 in 58 projections, 13 IDP.4A.U8.S8 and 45 signed IMMA."
+        raise RuntimeError(f"Missing {expected - found} or unexpected {found - expected} projections")
+    expected_rows = {(kind, m, flag) for kind in ("embedding", "residual", "swiglu")
+                     for m in DP4A_M + IMMA_M for flag in ((False, True) if kind == "residual" else (False,))}
+    expected_rows.update(("finish_down", m, False) for m in IMMA_M)
+    expected_rows.update(("merge", 0, save) for save in (True, False))
+    if rows != expected_rows:
+        raise RuntimeError(f"Missing or unexpected row kernels: {rows ^ expected_rows}")
+    print(f"SASS LDG.E.EF.128 in {len(variants)} projections, 13 IDP.4A.U8.S8 and 130 signed IMMA."
           " PTX verified", IMMA_PTX, flush=True)
     if set(attention) != {(kind, s) for kind in ("global_q4", "swa_ring") for s in (16, 32)}:
         raise RuntimeError("Expected both 16- and 32-slot global and SWA kernels")
@@ -164,14 +205,35 @@ def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
 
 def check_resources(binary: Path, env: dict, registers: dict, *, detailed=False):
     variants, packed, swa, softcap = check_sass(binary, env, detailed=True, registers=registers)
+    usage = subprocess.check_output([CUDA / "bin/cuobjdump.exe", "--dump-resource-usage", binary],
+                                    env=env, text=True)
+    resources = re.findall(r"Function (\S+):\s+REG:(\d+) STACK:(\d+) SHARED:\d+ LOCAL:(\d+)", usage)
+    if (len(resources) != len(registers) or
+            {name: int(reg) for name, reg, _, _ in resources} != {k: int(v) for k, v in registers.items()}
+            or any(int(stack) or int(local) for _, _, stack, local in resources)):
+        raise RuntimeError("Binary register, stack or local memory reports disagree with PTXAS")
+    print(f"cuobjdump verified zero stack and local memory for {len(resources)} entries", flush=True)
+    for name, used in registers.items():
+        if (any(s in name for s in ("merge_gated_quant", "residual_kernel", "embedding_kernel",
+                                    "swiglu_kernel", "finish_down_kernel")) and int(used) > 64):
+            raise RuntimeError(f"Register budget exceeded: {name} uses {used} > 64")
     for item in [*variants, packed, packed["wide"], swa, swa["wide"], *softcap]:
         used = int(registers[item["name"]])
         limit = 80 if item is swa or item is swa["wide"] or item is packed["wide"] else 64
+        if item.get("prefetch_w") or item.get("down_split_k") == 2:
+            if item["m"] > 16:
+                limit = 80
+            elif item["prefetch_w"] and item["down_split_k"] == 2:
+                limit = 72
         if used > limit:
             raise RuntimeError(f"Register budget exceeded: {item['name']} uses {used} > {limit}")
         item["registers"] = used
-    print("PTXAS projection registers by (M,K,warps):",
-          sorted((v["m"], v["k"], v["warps"], v["registers"]) for v in variants), flush=True)
+    print("PTXAS max projection registers by (prefetch, split K):",
+          {(p, s): max(v["registers"] for v in variants if v["prefetch_w"] == p and v["down_split_k"] == s)
+           for p in (False, True) for s in (1, 2)}, flush=True)
+    print("PTXAS max registers per row kernel:",
+          {kind: max(int(r) for name, r in registers.items() if kind + "_kernel" in name)
+           for kind in ("residual", "embedding", "merge_gated_quant", "swiglu", "finish_down")}, flush=True)
     for kind, kernel in (("global", packed), ("SWA", swa)):
         print(f"PTXAS {kind} registers (16, 32):", kernel["registers"], kernel["wide"]["registers"],
               flush=True)
@@ -268,6 +330,9 @@ import torch
 assert pathlib.Path(ext.__file__).resolve() == pathlib.Path({out.name!r}).resolve()
 assert all(callable(getattr(ext, fn)) for fn in {EXPORTS!r})
 assert ext.get_imma_small_n_warps() == 4
+assert ext.get_imma_down_warps() == 0
+assert ext.get_imma_v6_config() == (True, 4, 1)
+assert (ext.NORM_THREADS, ext.RMS_CHAINS) == (512, 128)
 assert ext.GLOBAL_BATCH == 12
 assert not torch.cuda.is_initialized()
 print("Max global dynamic shared bytes =", ext.MAX_CARRY_BYTES)
@@ -297,7 +362,7 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
         "source_sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
         "binary_sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
         "kernels": kernels, "spill_stores_bytes": 0, "spill_loads_bytes": 0,
-        "stack_bytes": 0, "ldl_count": 0, "stl_count": 0,
+        "stack_bytes": 0, "local_bytes": 0, "ldl_count": 0, "stl_count": 0,
         "compiler_errors": 0, "compiler_warnings": 0, "torch_cuda_initialized": torch.cuda.is_initialized(),
         "global_attention_shared_bytes": static_shared(packed),
         "global_attention_max_dynamic_bytes": dynamic,
@@ -311,6 +376,9 @@ print('CPU import OK', ext.__file__, 'CUDA initialized =', torch.cuda.is_initial
             "projection_instructions": ["LDG.E.EF.128", "IDP.4A.U8.S8",
                                         *sorted({v["imma_opcode"] for v in variants if v["imma_s32"]})],
             "imma_ptx": IMMA_PTX, "imma_count": sum(v["imma_s32"] > 0 for v in variants),
+            "prefetch_count": sum(v["prefetch_w"] for v in variants),
+            "split_k_count": sum(v["down_split_k"] == 2 for v in variants),
+            "merge_gated_quant_hot_bf16_stores": 0, "norm_threads": 512, "rms_chains": 128,
             "multi_token_staging": ["LDGSTS.E.BYPASS.128", "LDGSTS.E.64", "LDGSTS.E", "LDS.128"],
             "projection_count": len(variants),
         },

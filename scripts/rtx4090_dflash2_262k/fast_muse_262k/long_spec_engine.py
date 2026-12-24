@@ -72,6 +72,8 @@ class MuseGlimmer262KSpecEngine:
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._native_graphs = {}
         self._imma_warps = cuda.get_imma_small_n_warps()
+        self._down_warps = cuda.get_imma_down_warps()
+        self._imma_config = cuda.get_imma_v6_config()
         self._capture_stream = None
 
         def alloc(*shape, dtype=torch.bfloat16):
@@ -104,11 +106,13 @@ class MuseGlimmer262KSpecEngine:
         self._x = alloc(size, DIM)
         self._work = alloc(size * 2 * FFN)
         self._q = alloc(size, 32, 128)
-        self._og = alloc(size, 32, 128)
+        # The gate is live from QKVG until o_proj reuses _work. Attention
+        # consumes it in place, including the unfused SDPA diagnostic.
+        self._og = self._work[:size * 8704].view(size, 8704)[:, 4608:].view(size, 32, 128)
         self._act = (alloc(size * FFN, dtype=torch.int8), alloc(size, dtype=torch.float16),
                      alloc(size * (FFN // 256), dtype=torch.int32))
         self.scratch_bytes = _tensor_bytes((
-            self._arena, self._ids, self._hidden, self._x, self._work, self._q, self._og,
+            self._arena, self._ids, self._hidden, self._x, self._work, self._q,
             *self._act, self._tokens, self._mask, self._self_bits, self._depth, self.pos_buf))
         expected = storage(n, size, num_taps=len(self.taps), bf16_window=bf16_window)
         if self.scratch_bytes != expected["scratch_bytes"] or self.kv_bytes != expected["kv_bytes"]:
@@ -170,19 +174,19 @@ class MuseGlimmer262KSpecEngine:
 
         d_act, q_act, ff_act = act(DIM), act(4096), act(FFN)
 
-        def linear(a, w, out):
-            cuda.w4a8_dp4a_gemm_m_b1(*a, w.q_lin, w.scale, w.offset, out)
+        def linear(a, w, out, workspace=None):
+            cuda.w4a8_dp4a_gemm_m_b1(*a, w.q_lin, w.scale, w.offset, out, workspace=workspace)
 
         cuda.embed_tok_norm_m_b1(self._tokens[:m], e.emb_packed, e.emb_scale, e.emb_offset,
                                  x, *d_act, self.layers[0].input_layernorm)
         for i, layer in enumerate(self.layers):
             bank = self._kv[i]
             linear(d_act, layer.qkvg_proj, qkvg)
-            cuda.qkv_cache_262k_m_b1(qkvg, bank, q, og, cos, sin)
+            cuda.qkv_cache_262k_m_b1(qkvg, bank, q, None, cos, sin)
             if sdpa_depths is None:
                 attention = (cuda.attention_global_q4_tree_m_b1 if layer.is_global
                              else cuda.attention_swa_ring_tree_m_b1)
-                attention(q, og, bank, self.pos_buf, mask, depth, *q_act, self._arena, self._work)
+                attention(q, og, bank, self.pos_buf, mask, depth, *q_act, self._arena, None)
             else:
                 self._sdpa_attention(layer, bank, q, og, sdpa_depths, q_act)
             linear(q_act, layer.o_proj, y)
@@ -190,7 +194,8 @@ class MuseGlimmer262KSpecEngine:
                                            layer.pre_feedforward_layernorm, *d_act)
             linear(d_act, layer.gate_up_proj, gu)
             cuda.swiglu_quant_m_b1(gu, *ff_act)
-            linear(ff_act, layer.down_proj, y)
+            # After attention the arena is free until the next layer / logits.
+            linear(ff_act, layer.down_proj, y, self._arena)
             pre = self.layers[i + 1].input_layernorm if i + 1 < LAYERS else e.norm_weight
             tap = self._hidden[:m, self._tap_index[i], :] if i in self._tap_index else None
             cuda.residual_norm_quant_m_b1(x, y, layer.post_feedforward_layernorm, pre, *d_act, tap)
@@ -201,12 +206,16 @@ class MuseGlimmer262KSpecEngine:
     def _refresh_imma_graphs(self):
         # Captured launches bake in the C++ dispatch. Leave DP4A graphs alone.
         selected = cuda.get_imma_small_n_warps()
-        if selected != self._imma_warps:
+        down = cuda.get_imma_down_warps()
+        config = cuda.get_imma_v6_config()
+        if selected != self._imma_warps or down != self._down_warps or config != self._imma_config:
             for cache in (self.graphs, self._native_graphs):
                 for rows in tuple(cache):
                     if native_rows(rows) >= 8:
                         del cache[rows]
             self._imma_warps = selected
+            self._down_warps = down
+            self._imma_config = config
 
     @torch.inference_mode()
     def capture_graphs(self, sizes: Iterable[int] | None = None, *,

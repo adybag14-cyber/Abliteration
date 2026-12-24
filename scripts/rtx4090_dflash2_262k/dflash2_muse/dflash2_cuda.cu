@@ -29,8 +29,8 @@ using U = unsigned;
 constexpr int D = 6656, F = 19968, V = 202048, W = 2048, STEPS = 15;
 constexpr int NODES = 32, GRAFT = 8, BLOCK = STEPS + 1;
 constexpr int PATH = 32, MIN_TIP_DEPTH = 12;
-constexpr int HIST_CAP = 8192, TIP_THREADS = 256;
-static_assert((HIST_CAP & (HIST_CAP-1))==0 && HIST_CAP+STEPS < (1<<16));
+constexpr int HIST_CAP = 16384, TIP_THREADS = 256;
+static_assert((HIST_CAP & (HIST_CAP-1))==0 && HIST_CAP+PATH < (1<<16));
 static_assert(PATH == NODES && PATH == 2 * BLOCK);
 static_assert(GRAFT < MIN_TIP_DEPTH);
 static_assert(NODES==sizeof(U)*CHAR_BIT && GRAFT<=STEPS, "tree must fit one mask and graft one path");
@@ -44,12 +44,29 @@ struct Candidates { int64_t* ids; float* values; };
 struct Tree { int64_t* tokens; void* masks; int *depths, *parents; bool narrow; };
 struct Graft { const int64_t* tokens; const int* length; int cap; };
 struct History { int32_t *tokens, *len; };
-// The caller owns the packed data. One or two 16-ID spines are followed by
+// [commit count, absolute end, EOS count, IDs...]. Negative EOS count
+// selects a bitset instead of an arbitrarily long per-lane search.
+constexpr int STOP_WORDS = 3 + (V+31)/32;
+static_assert(STOP_WORDS >= 3+PATH, "space for the short EOS list");
+// The caller owns the packed data. One to four 16-ID spines are followed by
 // (node, depth) pairs and one FP32 gap. The original 136-byte query omits depth.
 struct TipQuery {
     int64_t* spines;
     int min_depth, count;
     __host__ __device__ bool legacy() const { return min_depth==STEPS && count==1; }
+};
+
+struct TipPolicy {
+    int min_match, min_low, protect;
+    float high_gap, full_gap, root_gap;
+    bool root;
+
+    __host__ __device__ int minimum(float gap) const {
+        return gap<high_gap && min_low>min_match ? min_low : min_match;
+    }
+    __host__ __device__ int reserved(float gap) const {
+        return gap>=full_gap ? 0 : protect;
+    }
 };
 
 // Virtual positions count from the oldest retained token. The last history
@@ -62,22 +79,45 @@ struct TipWindow {
     __host__ __device__ inline int get(int pos) const {
         return pos<size ? ring[(start+pos)&(HIST_CAP-1)] : spine[1+pos-size];
     }
-    __host__ __device__ inline uint64_t best(int t, int depth) const {
-        int k0=spine[depth], k1=spine[depth-1], k2=spine[depth-2];
-        int k3=spine[depth-3], k4=spine[depth-4], k5=spine[depth-5];
+    __host__ __device__ inline uint64_t score(int pos, int end, int minimum,
+                                             int k1, int k2, int k3, int k4, int k5) const {
+        if (pos<minimum-1 || pos>=end || get(pos-1)!=k1 || get(pos-2)!=k2) return 0;
+        int n=3;
+        if (pos>=3 && get(pos-3)==k3) {
+            n=4;
+            if (pos>=4 && get(pos-4)==k4)
+                n=pos>=5 && get(pos-5)==k5 ? 6 : 5;
+        }
+        return n>=minimum ? (uint64_t(n)<<32) | uint64_t(pos) : 0;
+    }
+    __host__ __device__ inline uint64_t best(int t, int depth, int minimum) const {
+        // For a root lookup use the last six committed IDs, ending at the
+        // anchor. No speculative IDs participate in a depth-zero search.
+        int end=size+depth-1;
+        if (end<minimum) return 0;
+        int k0=get(end), k1=get(end-1), k2=get(end-2);
+        int k3=get(end-3), k4=end>=4 ? get(end-4) : -1, k5=end>=5 ? get(end-5) : -1;
         uint64_t winner=0;
-        // Exclude the live suffix. Every hit must have a known successor.
-        for (int pos=t; pos<size+depth-1; pos+=TIP_THREADS) {
-            if (get(pos)!=k0) continue;
-            if (pos<2 || get(pos-1)!=k1 || get(pos-2)!=k2) continue;
-            int n=3;
-            if (pos>=3 && get(pos-3)==k3) {
-                n=4;
-                if (pos>=4 && get(pos-4)==k4)
-                    n=pos>=5 && get(pos-5)==k5 ? 6 : 5;
+        // Screen four physical ring entries per load. Map only matching
+        // ends back to logical positions, including across the wrap.
+        int bulk=(uintptr_t(ring)&15) ? 0 : size&~3;
+        for (int base=t*4; base<bulk; base+=4*TIP_THREADS) {
+            int4 v=reinterpret_cast<const int4*>(ring)[base/4];
+            U bits=U(v.x==k0) | (U(v.y==k0)<<1) | (U(v.z==k0)<<2) | (U(v.w==k0)<<3);
+            while (bits) {
+                int i=(bits&1) ? 0 : (bits&2) ? 1 : (bits&4) ? 2 : 3;
+                bits&=bits-1;
+                int pos=(base+i-start)&(HIST_CAP-1);
+                uint64_t value=score(pos,end,minimum,k1,k2,k3,k4,k5);
+                if (value>winner) winner=value;
             }
-            uint64_t score=(uint64_t(n)<<32) | uint64_t(pos);
-            if (score>winner) winner=score;
+        }
+        // A partial ring starts at zero. Check its last 0..3 IDs and the
+        // speculative spine here. Also supports unaligned external slices.
+        for (int pos=bulk+t; pos<end; pos+=TIP_THREADS) {
+            if (get(pos)!=k0) continue;
+            uint64_t value=score(pos,end,minimum,k1,k2,k3,k4,k5);
+            if (value>winner) winner=value;
         }
         return winner;
     }
@@ -114,8 +154,8 @@ void topk(cudaStream_t, const bf*, Candidates, U*, int, const int64_t*);
 void select_tree(cudaStream_t, const bf*, const bf*, const bf*, Candidates, const int64_t*,
                  Tree, int, float, int, bool, Graft, TipQuery, float, float, float);
 void apply_tip(cudaStream_t, int64_t*, int*, int*, int*, const int*, const int*, int, int, int);
-void gpu_tip31(cudaStream_t, TipQuery, History, Tree, int, int, float, const int*, int, int*);
-void match(cudaStream_t, const int64_t*, const int64_t*, const int*, const bf*, Accepted, int, int, History);
+void gpu_tip31(cudaStream_t, TipQuery, History, Tree, int, int, float, const int*, int, int*, TipPolicy);
+void match(cudaStream_t, const int64_t*, const int64_t*, const int*, const bf*, Accepted, int, int, History, int*);
 
 #ifndef MUSE_DFLASH2_BINDINGS
 constexpr U ALL = 0xffffffffu;
@@ -250,24 +290,27 @@ void gemm(cudaStream_t stream, int m, int n, int k, const bf* x, Weights w, bf* 
 // BF16 rounding. Each lane owns a vector of eight channels from X and W.
 __global__ __launch_bounds__(256,4) void bf16_projection_kernel(
         const bf* x, const bf* weight, bf* out, int m, int n) {
-    __shared__ float4 tmp[8][32];
+    __shared__ float4 tmp[7][32];
     int t=threadIdx.x, warp=t>>5, lane=t&31, r=lane>>2, c=lane&3;
     int col=8*blockIdx.x, k0=warp*32+c*8;
     const bf* w=weight+(col+r)*D+k0;
     const bf* u=x+r*D+k0;
+    // The selector has only 15 rows. Reuse a valid row for its discarded
+    // high fragment so every warp can issue both X loads unconditionally.
+    const bf* upper=u+(r+8<m ? 8*D : 0);
     float4 a{};
     #pragma unroll 2
     for (int i=0; i<D; i+=256) {
         uint4 v=stream128(w+i), lo=*reinterpret_cast<const uint4*>(u+i);
-        uint4 hi=r+8<m ? *reinterpret_cast<const uint4*>(u+8*D+i) : make_uint4(0,0,0,0);
+        uint4 hi=*reinterpret_cast<const uint4*>(upper+i);
         mma(a,lo.x,hi.x,lo.y,hi.y,v.x,v.y);
         mma(a,lo.z,hi.z,lo.w,hi.w,v.z,v.w);
     }
-    tmp[warp][lane]=a;
+    if (warp) tmp[warp-1][lane]=a;
     __syncthreads();
     if (!warp) {
         #pragma unroll
-        for (int i=1; i<8; ++i) {
+        for (int i=0; i<7; ++i) {
             float4 b=tmp[i][lane];
             a.x+=b.x; a.y+=b.y; a.z+=b.z; a.w+=b.w;
         }
@@ -293,20 +336,31 @@ void embed(cudaStream_t s, int m, const int64_t* ids, int mask, Weights w, bf* o
     embed_kernel<<<dim3(13,m),256,0,s>>>(ids,mask,w,out);
 }
 
-template<int Side>
-DEV bf conv(const bf* x, const bf* dyn, const bf* base, int t, int c) {
-    const bf* d = dyn + (t*4 + Side*2)*GROUPS + (c >> 4);
-    const bf* b = base + Side*2*D + c;
-    float a = (float(b[0]) + float(d[0])) * float(x[t*D+c]);
-    if (t) a = __fadd_rn(a, __fmul_rn(float(b[D]) + float(d[GROUPS]), float(x[(t-1)*D+c])));
-    return __float2bfloat16_rn(a);
+DEV float conv_value(float x, float prev, float b0, float b1, float d0, float d1, int row) {
+    float a=__fmul_rn(b0+d0,x);
+    return row ? __fadd_rn(a,__fmul_rn(b1+d1,prev)) : a;
 }
+DEV float low_bf(U v) { return __uint_as_float(v<<16); }
+DEV float high_bf(U v) { return __uint_as_float(v&0xffff0000u); }
+DEV U conv_pair(U x, U prev, U b0, U b1, float d0, float d1, int row) {
+    return pair_bf(conv_value(low_bf(x),low_bf(prev),low_bf(b0),low_bf(b1),d0,d1,row),
+                   conv_value(high_bf(x),high_bf(prev),high_bf(b0),high_bf(b1),d0,d1,row));
+}
+// Each 128-bit channel vector stays within one 16-channel dynamic group.
 __global__ void grouped_conv_prepare_kernel(const bf* x, const bf* dyn, const bf* base, bf* out) {
-    int c = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
-    out[t*D+c] = conv<0>(x,dyn,base,t,c);
+    int v=blockIdx.x*64+threadIdx.x, t=blockIdx.y, k=t*(D/8)+v;
+    const bf* d=dyn+t*4*GROUPS+(v>>1);
+    float d0=float(d[0]), d1=float(d[GROUPS]);
+    uint4 cur=*reinterpret_cast<const uint4*>(x+8*k);
+    uint4 prev=t ? *reinterpret_cast<const uint4*>(x+8*k-D) : make_uint4(0,0,0,0);
+    uint4 a=*reinterpret_cast<const uint4*>(base+8*v);
+    uint4 b=*reinterpret_cast<const uint4*>(base+8*v+D);
+    reinterpret_cast<uint4*>(out)[k]=make_uint4(
+        conv_pair(cur.x,prev.x,a.x,b.x,d0,d1,t), conv_pair(cur.y,prev.y,a.y,b.y,d0,d1,t),
+        conv_pair(cur.z,prev.z,a.z,b.z,d0,d1,t), conv_pair(cur.w,prev.w,a.w,b.w,d0,d1,t));
 }
 void prepare(cudaStream_t s, const bf* x, const bf* dyn, const bf* base, bf* out) {
-    grouped_conv_prepare_kernel<<<dim3(26,16),256,0,s>>>(x,dyn,base,out);
+    grouped_conv_prepare_kernel<<<dim3(D/(8*64),16),64,0,s>>>(x,dyn,base,out);
 }
 
 // Fuse the second convolution, BF16 residual add and next layer's RMSNorm.
@@ -316,27 +370,51 @@ __global__ __launch_bounds__(512) void rms_kernel(const bf* x, const bf* dyn, co
         bf* residual, const float* weight, bf* out, float eps) {
     int row = blockIdx.x, i = threadIdx.x;
     __shared__ float partial[16];
-    float a[13], sum = 0;
+    // One packed BF16 pair in the fused case, one FP32 value otherwise.
+    U values[13];
+    float2 sum{};
     #pragma unroll
     for (int j=0; j<13; ++j) {
-        int c = i + j*512;
-        size_t k = size_t(row)*D+c;
         if constexpr (Finish) {
-            bf y = conv<1>(x,dyn,base,row,c);
-            bf z = __float2bfloat16_rn(float(residual[k]) + float(y));
-            residual[k] = z;
-            a[j] = float(z);
-        } else a[j] = float(x[k]);
-        sum = fmaf(a[j], a[j], sum);
+            int c=2*i+j*512, k=row*D+c;
+            const bf* d=dyn+(row*4+2)*GROUPS+(c>>4);
+            U y=conv_pair(*reinterpret_cast<const U*>(x+k),
+                          row ? *reinterpret_cast<const U*>(x+k-D) : 0u,
+                          *reinterpret_cast<const U*>(base+2*D+c),
+                          *reinterpret_cast<const U*>(base+3*D+c),float(d[0]),float(d[GROUPS]),row);
+            U& r=*reinterpret_cast<U*>(residual+k);
+            U z=pair_bf(low_bf(r)+low_bf(y),high_bf(r)+high_bf(y));
+            r=z;
+            values[j]=z;
+            sum.x=fmaf(low_bf(z),low_bf(z),sum.x);
+            sum.y=fmaf(high_bf(z),high_bf(z),sum.y);
+        } else {
+            float z=float(x[size_t(row)*D+i+j*512]);
+            values[j]=__float_as_uint(z);
+            sum.x=fmaf(z,z,sum.x);
+        }
     }
-    sum = sum_warp(sum);
-    if (!(i & 31)) partial[i>>5] = sum;
+    if constexpr (Finish) {
+        // Adjacent channels share loads. The two 16-lane reductions
+        // reproduce old XOR strides 16,8,4,2 before the final even+odd.
+        float total=sum_warp<16>(sum.x)+sum_warp<16>(sum.y);
+        if (!(i&15)) partial[i>>4]=total;
+    } else {
+        float total=sum_warp(sum.x);
+        if (!(i&31)) partial[i>>5]=total;
+    }
     __syncthreads();
     float inv = rsqrtf(sum_warp<16>(partial[i & 15]) / D + eps);
     #pragma unroll
     for (int j=0; j<13; ++j) {
-        int c = i + j*512;
-        out[size_t(row)*D+c] = __float2bfloat16_rn(a[j] * inv * weight[c]);
+        if constexpr (Finish) {
+            int c=2*i+j*512;
+            *reinterpret_cast<U*>(out+row*D+c)=pair_bf(low_bf(values[j])*inv*weight[c],
+                                                       high_bf(values[j])*inv*weight[c+1]);
+        } else {
+            int c=i+j*512;
+            out[size_t(row)*D+c]=__float2bfloat16_rn(__uint_as_float(values[j])*inv*weight[c]);
+        }
     }
 }
 void normalize(cudaStream_t s, int m, const bf* x, const float* w, bf* out, float eps) {
@@ -344,7 +422,7 @@ void normalize(cudaStream_t s, int m, const bf* x, const float* w, bf* out, floa
 }
 void finish(cudaStream_t s, const bf* y, const bf* dyn, const bf* base, bf* res,
             const float* w, bf* out, float eps) {
-    rms_kernel<true><<<16,512,0,s>>>(y,dyn,base,res,w,out,eps);
+    rms_kernel<true><<<16,256,0,s>>>(y,dyn,base,res,w,out,eps);
 }
 __global__ void swiglu_kernel(const bf* gu, bf* out) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -437,7 +515,9 @@ constexpr float ATTN_SCALE = 0.08838834764831845f;
 struct AttnTile {
     union {
         uint4 q[64*16];
-        float reduce[2][16][16];
+        // A warp reads eight rows from four stripes. Stride 24 maps
+        // those groups to distinct banks without increasing the union.
+        float reduce[2][16][24];
         uint4 v[128*8];
     };
     union {
@@ -622,8 +702,7 @@ void attention(cudaStream_t s, const bf* raw, const float* qw, const float* kw, 
 // BF16's sortable representation fits in the high word. The low word is
 // an inverted index so all reductions are exact unsigned maxima. Shards
 // cover consecutive IDs, and their lists are emitted in descending order.
-DEV U top_key(bf value, int local) {
-    U u=__bfloat16_as_ushort(value);
+DEV U top_key(U u, int local) {
     if (!(u & 0x7fffu)) u=0; // signed zero is a tie
     U rank=(u & 0x8000u) ? (u ^ 0xffffu) : (u ^ 0x8000u);
     if ((u & 0x7fffu)>0x7f80u) rank=0xff81u;
@@ -642,10 +721,30 @@ __global__ __launch_bounds__(512) void topk_shards_kernel(const bf* logits, U* s
     int t=threadIdx.x, lane=t&31, base=(blockIdx.y*16+blockIdx.x);
     logits+=base*shard;
     U keys[ITEMS];
-    #pragma unroll
-    for (int j=0; j<ITEMS; ++j) {
-        int k=j*512+t;
-        keys[j]=k<shard ? top_key(logits[k],k) : 0;
+    if (ITEMS==25 && shard>=24*512) {
+        // Full-vocabulary shards are 12628 BF16s, alternately aligned
+        // and four elements off. Round down within the logits allocation,
+        // suppress the overlap, then handle the final <512 IDs separately.
+        int skip=(base*shard)&7;
+        #pragma unroll
+        for (int j=0; j<3; ++j) {
+            int k=(j*512+t)*8-skip;
+            uint4 v=stream128(logits+k);
+            U words[4]={v.x,v.y,v.z,v.w};
+            #pragma unroll
+            for (int i=0; i<8; ++i) {
+                U u=(words[i/2]>>(16*(i&1)))&0xffffu;
+                keys[8*j+i]=k+i>=0 ? top_key(u,k+i) : 0u;
+            }
+        }
+        int k=24*512+t-skip;
+        keys[24]=k<shard ? top_key(__bfloat16_as_ushort(logits[k]),k) : 0;
+    } else {
+        #pragma unroll
+        for (int j=0; j<ITEMS; ++j) {
+            int k=j*512+t;
+            keys[j]=k<shard ? top_key(__bfloat16_as_ushort(logits[k]),k) : 0;
+        }
     }
     U ceiling=0xffffffffu;
     #pragma unroll 1
@@ -947,26 +1046,32 @@ void apply_tip(cudaStream_t s, int64_t* tokens, int* masks, int* depths, int* pa
 // One graph node after the selector. No host query, reply, or launch on replay.
 __global__ __launch_bounds__(256) void gpu_tip31_graft_kernel(
         TipQuery tip, History hist, Tree tree, int budget, int max_len, float gap_thresh,
-        const int* context, int last_tip_pos, int* hit) {
+        const int* context, int last_tip_pos, int* hit, TipPolicy policy) {
     __shared__ int32_t spine[BLOCK];
     __shared__ U winners[TIP_THREADS/32];
     int t=threadIdx.x;
     if (!t && hit) *hit=0;
     const int* meta=reinterpret_cast<const int*>(tip.spines+tip.count*BLOCK);
     float gap=__int_as_float(meta[tip.legacy() ? 1 : 2*tip.count]);
-    if (!(gap>=gap_thresh) || (context && *context>last_tip_pos)) return;
+    int deep=gap>=gap_thresh ? tip.count : 0;
+    bool fallback=policy.root && gap<policy.root_gap;
+    if ((!deep && !fallback) || (context && *context>last_tip_pos)) return;
     int written=*hist.len;
     if (written<=0) return;  // warm-up before the first prefill
     int size=min(written,HIST_CAP);
     TipWindow window{hist.tokens,spine,written-size,size};
     #pragma unroll 1
-    for (int i=0; i<tip.count; ++i) {
-        int node=meta[2*i], depth=tip.legacy() ? STEPS : meta[2*i+1];
-        if (depth<tip.min_depth || depth>STEPS || node<depth || node>=budget-1) continue;
-        int avail=min(max_len,min(PATH-1-depth,budget-1-node));
-        if (t<=depth) spine[t]=int32_t(tip.spines[i*BLOCK+t]);
+    for (int i=0; i<deep+int(fallback); ++i) {
+        bool root=i==deep;
+        int node=root ? 0 : meta[2*i];
+        int depth=root ? 0 : (tip.legacy() ? STEPS : meta[2*i+1]);
+        if (!root && (depth<tip.min_depth || depth>STEPS || node<depth || node>=budget-1)) continue;
+        int avail=min(root ? 6 : max_len,min(PATH-1-depth,budget-1-node));
+        avail=min(avail,budget-policy.reserved(gap));
+        if (avail<=0) continue;
+        if (!root && t<=depth) spine[t]=int32_t(tip.spines[i*BLOCK+t]);
         __syncthreads();
-        uint64_t score=window.best(t,depth);
+        uint64_t score=window.best(t,depth,root ? 4 : policy.minimum(gap));
         // End positions fit in 16 bits. Narrow losslessly for SM89's native
         // unsigned warp maximum. The vote also fences reuse of the spine.
         U packed=(U(score>>32)<<16) | U(score);
@@ -978,19 +1083,36 @@ __global__ __launch_bounds__(256) void gpu_tip31_graft_kernel(
         int first=int(winner&0xffffu)+1;
         int keep=budget-min(avail,size+depth-first);
         int id=t>=keep && t<budget ? window.get(first+t-keep) : 0;
-        if (write_tip_tail(tree,node,depth,keep,budget,id) && !t && hit) *hit=i+1;
+        if (root) {
+            // Follow an existing prefix and reclaim one tail row per hit.
+            // IDs are already in their final lanes. Never attach a second
+            // child with the same token, even when only one row is free.
+            int parent=tree.parents[t];
+            int token=int(tree.tokens[t]);
+            while (keep<budget) {
+                int want=__shfl_sync(ALL,id,keep);
+                U found=__ballot_sync(ALL,t<keep && parent==node && token==want);
+                if (!found) break;
+                node=__ffs(int(found))-1;
+                ++depth;
+                ++keep;
+            }
+            if (keep==budget) return;
+        }
+        if (write_tip_tail(tree,node,depth,keep,budget,id) && !t && hit) *hit=root ? -1 : i+1;
         return;
     }
 }
 void gpu_tip31(cudaStream_t s, TipQuery tip, History hist, Tree tree, int budget, int max_len,
-               float gap_thresh, const int* context, int last_tip_pos, int* hit) {
-    gpu_tip31_graft_kernel<<<1,256,0,s>>>(tip,hist,tree,budget,max_len,gap_thresh,context,last_tip_pos,hit);
+               float gap_thresh, const int* context, int last_tip_pos, int* hit, TipPolicy policy) {
+    gpu_tip31_graft_kernel<<<1,TIP_THREADS,0,s>>>(tip,hist,tree,budget,max_len,gap_thresh,
+                                                 context,last_tip_pos,hit,policy);
 }
 
 // The path has one emitted successor per consumed input, including the
 // correction (or bonus) at its last node. A separate grid gathers the taps.
 __global__ void match_path_kernel(const int64_t* preds, const int64_t* toks, const int* parents,
-                                   Accepted out, int budget, int max_emit, History hist) {
+                                   Accepted out, int budget, int max_emit, History hist, int* stop) {
     int t=threadIdx.x, cur=0, n=0, parent=t<budget ? parents[t] : -1;
     int64_t token=t<budget ? toks[t] : -1, pred=t<budget ? preds[t] : -1;
     int64_t next;
@@ -1001,12 +1123,29 @@ __global__ void match_path_kernel(const int64_t* preds, const int64_t* toks, con
         ++n;
         cur=__ffs(int(__ballot_sync(ALL,parent==cur && token==next)))-1;
     } while (cur>=0 && n<max_emit && n<PATH);
+    // Keep the original acceptance count in the D2H packet for statistics.
+    // Limit actual writes before a partial commit can wrap either ring and
+    // destroy still-live rows. Only the pending anchor is excluded from KV.
+    int take=n;
+    if (stop) {
+        int stop_at=stop[1], eos_count=min(stop[2],PATH);
+        bool eos=false;
+        if (eos_count<0) {
+            if (U(emitted)<V) eos=(U(stop[3+(emitted>>5)])>>(emitted&31))&1u;
+        } else {
+            for (int i=0; i<eos_count; ++i) eos |= emitted==stop[3+i];
+        }
+        U ends=__ballot_sync(ALL,t<n && eos);
+        take=min(n,max(0,stop_at-__shfl_sync(ALL,!t ? *out.context : 0,0)));
+        if (ends) take=min(take,__ffs(int(ends)));
+        if (!t) *stop=take;
+    }
     if (hist.tokens) {
         // The old anchor is already in the ring. Broadcast the cursor before
         // lane zero advances it, and append each lane's verified successor.
         int h=__shfl_sync(ALL,!t ? *hist.len : 0,0);
-        if (t<n) hist.tokens[(h+t)&(HIST_CAP-1)]=emitted;
-        if (!t) *hist.len=h+n;
+        if (t<take) hist.tokens[(h+t)&(HIST_CAP-1)]=emitted;
+        if (!t) *hist.len=h+take;
     }
     if (!t) {
         int pos=*out.context;
@@ -1023,9 +1162,9 @@ __global__ void gather_taps_kernel(const uint4* taps, Accepted out) {
         reinterpret_cast<uint4*>(out.taps)[row*WIDTH4+i]=taps[out.slots[row]*WIDTH4+i];
 }
 void match(cudaStream_t s, const int64_t* preds, const int64_t* toks, const int* parents,
-           const bf* taps, Accepted out, int budget, int max_emit, History hist) {
+           const bf* taps, Accepted out, int budget, int max_emit, History hist, int* stop) {
     int rows=budget<max_emit ? budget : max_emit;
-    match_path_kernel<<<1,NODES,0,s>>>(preds,toks,parents,out,budget,rows,hist);
+    match_path_kernel<<<1,NODES,0,s>>>(preds,toks,parents,out,budget,rows,hist,stop);
     gather_taps_kernel<<<dim3((5*D/8+255)/256,rows),256,0,s>>>(
         reinterpret_cast<const uint4*>(taps),out);
 }
@@ -1037,14 +1176,15 @@ using OptionalTensor = const std::optional<at::Tensor>&;
 using Shape = std::initializer_list<int64_t>;
 
 uint64_t tip31_score_cpu(const std::vector<int32_t>& ring, int written,
-                         const std::vector<int32_t>& spine) {
-    TORCH_CHECK(ring.size()==HIST_CAP && written>0 && spine.size()>MIN_TIP_DEPTH &&
-                spine.size()<=BLOCK,"invalid tip search window");
+                         const std::vector<int32_t>& spine, int minimum) {
+    TORCH_CHECK(ring.size()==HIST_CAP && written>0 && (spine.size()==1 || spine.size()>MIN_TIP_DEPTH) &&
+                spine.size()<=BLOCK && minimum>=3 && minimum<=6,"invalid tip search window");
+    if (spine.size()==1) minimum=std::max(minimum,4);
     int size=std::min(written,HIST_CAP);
     TipWindow window{ring.data(),spine.data(),written-size,size};
     uint64_t best=0;
     for (int t=0; t<TIP_THREADS; ++t)
-        best=std::max(best,window.best(t,int(spine.size())-1));
+        best=std::max(best,window.best(t,int(spine.size())-1,minimum));
     return best;
 }
 
@@ -1315,7 +1455,7 @@ void selector_lattice_tree(T gate, T prev, T next, T ids, T values, T anchor,
                 std::isfinite(tau_high_conf) && std::isfinite(gap_lo) && std::isfinite(gap_hi),
                 "invalid tree parameters");
     TORCH_CHECK(tip_min_depth>=MIN_TIP_DEPTH && tip_min_depth<=STEPS &&
-                tip_max_candidates>=1 && tip_max_candidates<=2,"invalid tip selection parameters");
+                tip_max_candidates>=1 && tip_max_candidates<=4,"invalid tip selection parameters");
     bool narrow=masks.scalar_type()==at::kUInt16;
     TORCH_CHECK(!narrow || budget<=16,"budgets above 16 require int32 masks");
     auto capacity=[budget](T x) {
@@ -1352,21 +1492,30 @@ void apply_tip_graft(T tokens, T masks, T depths, T parents, T tip_tokens, T tip
 void gpu_tip31_graft(T tip_query, T hist_tokens, T hist_len, T tokens, T masks, T depths,
                      T parents, int budget, int tip_max_len, float tip_gap_thresh,
                      int tip_max_candidates, int tip_min_depth, OptionalTensor ctx,
-                     int last_tip_pos, OptionalTensor hit) {
+                     int last_tip_pos, OptionalTensor hit, int tip_min_match, int tip_min_match_low_gap,
+                     float tip_high_gap, int tip_protect_slots, float tip_full_gap,
+                     bool tip_root_fallback, float tip_root_gap) {
     Args a(tokens);
     TORCH_CHECK(budget>=20 && budget<=NODES && std::isfinite(tip_gap_thresh) &&
                 tip_min_depth>=MIN_TIP_DEPTH && tip_min_depth<=STEPS &&
                 tip_max_len>=1 && tip_max_len<PATH-tip_min_depth &&
-                tip_max_candidates>=1 && tip_max_candidates<=2,"invalid GPU tip parameters");
+                tip_max_candidates>=1 && tip_max_candidates<=4 &&
+                tip_min_match>=3 && tip_min_match<=6 && tip_min_match_low_gap>=3 &&
+                tip_min_match_low_gap<=6 && tip_protect_slots>=0 && tip_protect_slots<=budget-2 &&
+                std::isfinite(tip_high_gap) && std::isfinite(tip_full_gap) &&
+                std::isfinite(tip_root_gap),"invalid GPU tip parameters");
     Tree tree{a.l(tokens,{NODES}),a.i(masks,NODES),a.i(depths,NODES),a.i(parents,NODES),false};
     gpu_tip31(a.stream,a.query(tip_query,tip_min_depth,tip_max_candidates),
               a.history(hist_tokens,hist_len),tree,budget,tip_max_len,tip_gap_thresh,
-              ctx ? a.i(*ctx) : nullptr,last_tip_pos,hit ? a.i(*hit) : nullptr);
+              ctx ? a.i(*ctx) : nullptr,last_tip_pos,hit ? a.i(*hit) : nullptr,
+              {tip_min_match,tip_min_match_low_gap,tip_protect_slots,tip_high_gap,tip_full_gap,
+               tip_root_gap,tip_root_fallback});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void match_and_gather_taps(T preds, T toks, T parents, T taps, T inject, T slots,
                            T emitted, T count, T anchor, T pos, T ctx, int budget,
-                           std::optional<int> max_emit, OptionalTensor hist_tokens, OptionalTensor hist_len) {
+                           std::optional<int> max_emit, OptionalTensor hist_tokens, OptionalTensor hist_len,
+                           OptionalTensor stop) {
     Args a(preds);
     int m=rows(preds,NODES), n=rows(toks,NODES), p=rows(parents,NODES);
     TORCH_CHECK(budget>=1 && budget<=m && budget<=n && budget<=p &&
@@ -1380,7 +1529,8 @@ void match_and_gather_taps(T preds, T toks, T parents, T taps, T inject, T slots
                  a.l(anchor),a.i(pos),a.i(ctx)};
     TORCH_CHECK(bool(hist_tokens)==bool(hist_len),"supply both hist_tokens and hist_len");
     History hist=hist_tokens ? a.history(*hist_tokens,*hist_len) : History{};
-    match(a.stream,a.l(preds,{m}),a.l(toks,{n}),a.i(parents,p),a.b(taps,{m,5,D}),out,budget,limit,hist);
+    match(a.stream,a.l(preds,{m}),a.l(toks,{n}),a.i(parents,p),a.b(taps,{m,5,D}),out,budget,limit,
+          hist,stop ? a.i(*stop,STOP_WORDS) : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 #endif
@@ -1395,7 +1545,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("ATTN_PARTIAL_FLOATS")=PARTIAL;
     m.attr("TOPK_SCRATCH_WORDS")=TOP_SCRATCH;
     m.attr("HIST_CAP")=HIST_CAP;
-    m.def("_tip31_score_cpu",&tip31_score_cpu,arg("ring"),arg("written"),arg("spine"));
+    m.attr("STOP_WORDS")=STOP_WORDS;
+    m.def("_tip31_score_cpu",&tip31_score_cpu,arg("ring"),arg("written"),arg("spine"),arg("minimum")=3);
     m.def("_effective_tau",&effective_tau,arg("tau"),arg("tau_high_conf"),arg("gap_lo"),
           arg("gap_hi"),arg("mean_gap"));
     // Bench scripts may load both dflash2_cuda and dflash2_muse.dflash2_cuda.
@@ -1438,12 +1589,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           arg("tokens"),arg("masks_i32"),arg("depths"),arg("parents"),arg("budget"),
           arg("tip_max_len")=16,arg("tip_gap_thresh")=5.f,arg("tip_max_candidates")=1,
           arg("tip_min_depth")=STEPS,arg("ctx_len_gpu")=pybind11::none(),arg("last_tip_pos")=INT_MAX,
-          arg("tip_hit")=pybind11::none());
+          arg("tip_hit")=pybind11::none(),arg("tip_min_match")=3,arg("tip_min_match_low_gap")=3,
+          arg("tip_high_gap")=5.f,arg("tip_protect_slots")=0,arg("tip_full_gap")=8.5f,
+          arg("tip_root_fallback")=false,arg("tip_root_gap")=4.5f);
     m.def("match_and_gather_taps",&match_and_gather_taps,arg("target_preds"),arg("prop_toks"),
           arg("prop_parents"),arg("target_taps"),arg("out_inject_taps"),arg("out_slots"),
           arg("out_emitted"),arg("out_acc_len"),arg("out_new_anchor"),arg("out_inject_pos"),
           arg("ctx_len_gpu"),arg("budget")=16,arg("max_emit")=pybind11::none(),
-          arg("hist_tokens")=pybind11::none(),arg("hist_len")=pybind11::none());
+          arg("hist_tokens")=pybind11::none(),arg("hist_len")=pybind11::none(),arg("stop")=pybind11::none());
 }
 #endif
 

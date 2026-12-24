@@ -130,7 +130,7 @@ class Build(unittest.TestCase):
         self.assertEqual(report["wide_global_attention_dynamic_bytes"], cuda.WIDE_GLOBAL_BYTES)
         self.assertEqual(cuda.WIDE_GLOBAL_BYTES, 56320)
         self.assertEqual(report["wide_swa_attention_shared_bytes"], 38912)
-        self.assertEqual(report["stack_bytes"] + report["ldl_count"] + report["stl_count"], 0)
+        self.assertEqual(report["stack_bytes"] + report["local_bytes"] + report["ldl_count"] + report["stl_count"], 0)
         self.assertEqual(report["spill_stores_bytes"] + report["spill_loads_bytes"], 0)
         self.assertEqual(report["kernels"], len(report["registers"]))
         self.assertTrue(all(callable(getattr(cuda, name)) for name in build_ext.EXPORTS))
@@ -140,14 +140,22 @@ class Build(unittest.TestCase):
         self.assertEqual(swa, report["swa_attention"])
         self.assertEqual(softcap, report["softcap"])
         self.assertEqual(projections, report["projections"])
-        self.assertTrue(all(v["registers"] <= 64 for v in projections))
-        self.assertEqual(len(projections), 58)
-        self.assertEqual({(v["m"], v["k"], v["warps"]) for v in projections if v["imma_s32"]},
-                         {(m, k, w) for m in (8, 12, 16, 24, 32) for k in (4096, DIM, FFN)
-                          for w in (1, 2, 4)})
+        self.assertEqual((cuda.NORM_THREADS, cuda.RMS_CHAINS), (512, 128))
+        merges = [r for name, r in report["registers"].items() if "merge_gated_quant_kernel" in name]
+        self.assertEqual(len(merges), 2)
+        self.assertLessEqual(max(merges), 64)
+        self.assertEqual(len(projections), 143)
+        self.assertEqual({(v["m"], v["k"], v["warps"], v["prefetch_w"], v["down_split_k"])
+                          for v in projections if v["imma_s32"]},
+                         {(m, k, w, p, s) for m, k, w, p, s in product(
+                             (8, 12, 16, 24, 32), (4096, DIM, FFN), (1, 2, 4, 8), (False, True), (1, 2))
+                          if (k == DIM or w < 8) and (k == FFN or s == 1)})
         for v in projections:
+            self.assertLessEqual(v["registers"], 80 if v["prefetch_w"] or v["down_split_k"] == 2 else 64)
             self.assertEqual(bool(v["mixed_dp4a"]), v["m"] <= 6)
             self.assertGreater(v["streaming_loads"], 0)
+            if v["imma_s32"]:
+                self.assertEqual(v["streaming_loads"], 4 if v["prefetch_w"] else 2)
         for narrow, mma, regs in ((packed, 16, 64), (swa, 32, 80)):
             for stage, kernel in ((16, narrow), (32, narrow["wide"])):
                 self.assertEqual(kernel["max_stage"], stage)
@@ -182,6 +190,27 @@ class Build(unittest.TestCase):
                 self.assertEqual(cuda.get_imma_small_n_warps(), w)
         self.assertFalse(torch.cuda.is_initialized())
 
+    def test_imma_v6_config(self):
+        self.assertEqual(cuda.get_imma_v6_config(), (True, 4, 1))
+        self.assertEqual(cuda.get_imma_down_warps(), 0)
+        self.addCleanup(cuda.set_imma_down_warps)
+        for w in (1, 2, 4, 0):
+            cuda.set_imma_down_warps(w)
+            self.assertEqual(cuda.get_imma_down_warps(), w)
+            self.assertEqual(cuda.get_imma_small_n_warps(), 4)
+            with self.assertRaises(ValueError):
+                cuda.set_imma_down_warps(8)
+            self.assertEqual(cuda.get_imma_down_warps(), w)
+        self.addCleanup(cuda.set_imma_v6_config)
+        for p, w, s in product((False, True), (4, 8), (1, 2)):
+            cuda.set_imma_v6_config(prefetch_w=p, large_n_warps=w, down_split_k=s)
+            self.assertEqual(cuda.get_imma_v6_config(), (p, w, s))
+            for bad in ((p, 2, s), (p, w, 0), (p, w, 3), ("off", w, s)):
+                with self.assertRaises((TypeError, ValueError)):
+                    cuda.set_imma_v6_config(*bad)
+                self.assertEqual(cuda.get_imma_v6_config(), (p, w, s))
+        self.assertFalse(torch.cuda.is_initialized())
+
     def test_reject_spills(self):
         for log in ("cl : warning C4101: unused", "ptxas warning : spills", "error: bad instruction"):
             with self.assertRaises(RuntimeError):
@@ -203,6 +232,9 @@ class Build(unittest.TestCase):
         x = torch.zeros(1)
         for fn, args in (
             (cuda.qkv_cache_262k_m_b1, (x, [x, x], x, x, x, x)),
+            (cuda.qkv_cache_262k_m_b1, (x, [x, x], x, None, x, x)),
+            (cuda.w4a8_dp4a_gemm_m_b1, (x,) * 8),
+            (cuda.attention_swa_ring_tree_m_b1, (x, x, [x, x], *([x] * 7), None)),
             (cuda.attention_swa_ring_tree_m_b1, (x, x, [x, x], *([x] * 8))),
             (cuda.attention_global_q4_tree_m_b1, (x, x, [x] * 4, *([x] * 8))),
             (cuda.prefill_write_q4_kv_b1, ([x, x], 0, x, x)),
@@ -354,7 +386,7 @@ def center4(words):
 
 
 def imma_group_dots(codes, packed, warps):
-    """CPU reconstruction of each 32-, 64- or 128-thread CTA from the PTX lane tables.
+    """CPU reconstruction of each 32-, 64-, 128- or 256-thread CTA from the PTX lane tables.
 
     Group is the batch dimension. Reconstruct the A, B and D registers
     independently of the dense dot-product oracle. Only the 16x32 @ 32x8
@@ -446,7 +478,7 @@ class Algebra(unittest.TestCase):
         counts = dict(group_int32=0, fp32=0, bf16=0)
         differences = 0
         for k in (4096, DIM, FFN):
-            n, groups = 32, k // 256
+            n, groups = (64 if k == DIM else 32), k // 256
             q = torch.randint(16, (n, groups, 256), dtype=torch.uint8, generator=gen)
             x = torch.randint(-127, 128, (STAGE, groups, 256), dtype=torch.int8, generator=gen)
             q[0].zero_()
@@ -460,7 +492,7 @@ class Algebra(unittest.TestCase):
             # Independent uncentered per-token reference in native K order.
             ref = torch.stack([(q.int() * row.int()).sum(-1, dtype=torch.int32).T for row in x], 1)
             fp, bf = ordered_projection(ref, x, sc, off, act)
-            for m, warps in ((m, w) for m in (8, 12, 16, 24, 32) for w in (1, 2, 4)):
+            for m, warps in product(build_ext.IMMA_M, (1, 2, 4, 8) if k == DIM else (1, 2, 4)):
                 d = imma_group_dots(x[:m], packed, warps)
                 differences += torch.count_nonzero(d != ref[:, :m]).item()
                 self.assertEqual(differences, 0, (k, m, warps))
@@ -472,7 +504,8 @@ class Algebra(unittest.TestCase):
                 counts["fp32"] += actual.numel()
                 counts["bf16"] += rounded.numel()
         STATS["cpu_imma_vs_serial"] = dict(k=[4096, DIM, FFN], m=[8, 12, 16, 24, 32],
-                                           warps=[1, 2, 4], elements=counts, bit_mismatches=differences)
+                                           warps=[1, 2, 4], extra_warps_k6656=[8],
+                                           elements=counts, bit_mismatches=differences)
 
     def test_long_global_cpu_stripes(self):
         """Exercise repeated full stripes and a final staged row at 4K and 262K."""
@@ -975,7 +1008,7 @@ class Algebra(unittest.TestCase):
                 self.assertEqual(ring[WINDOW:], after[WINDOW:])
 
     def test_model_and_vram(self):
-        # Read only the safetensors headers. Account for norm conversion and RoPE.
+        # The metadata-only path never opens a weight shard, even for its header.
         ckpt = runner.MODEL
         config = json.loads((ckpt / "config.json").read_text())["text_config"]
         self.assertEqual(config["layer_types"], (["sliding_attention"] * 3 + ["full_attention"]) * 13)
@@ -984,13 +1017,37 @@ class Algebra(unittest.TestCase):
                                                "num_key_value_heads", "head_dim", "sliding_window")],
                          [1048576, 32, 2, 128, 2048])
         total = 64 * 4
-        for shard in ckpt.glob("model-*.safetensors"):
-            with shard.open("rb") as f:
-                header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
-            for name, desc in header.items():
-                if name.startswith(("lm_head.", "model.language_model.")):
-                    start, end = desc["data_offsets"]
-                    total += (end-start) * (2 if name.endswith("norm.weight") else 1)
+        if os.environ.get("MUSE_262K_METADATA_ONLY") == "1":
+            index = json.loads((ckpt / "model.safetensors.index.json").read_text())["weight_map"]
+            quant = json.loads((ckpt / "packed_quant_config.json").read_text())["language_model"]
+            h, v, f = (config[k] for k in ("hidden_size", "vocab_size", "intermediate_size"))
+            q, kv = (config[k] * config["head_dim"] for k in ("num_attention_heads", "num_key_value_heads"))
+            widths = {"lm_head": v, "embed_tokens": v, "self_attn.q_proj": q, "self_attn.k_proj": kv,
+                      "self_attn.v_proj": kv, "self_attn.gate_proj": q, "self_attn.o_proj": q,
+                      "mlp.down_proj": f, "mlp.up_proj": f, "mlp.gate_proj": f}
+            matrices = 0
+            for name in index:
+                if not name.startswith(("lm_head.", "model.language_model.")):
+                    continue
+                if name.endswith("norm.weight"):
+                    total += h * 4
+                if name.endswith(".weight_packed"):
+                    module = name.removesuffix(".weight_packed")
+                    for suffix in (".weight_scale", ".weight_offset"):
+                        self.assertIn(module + suffix, index)
+                    elements = h * next(w for key, w in widths.items() if module.endswith(key))
+                    total += elements // 2 + 4 * (elements // quant["group_size"])
+                    matrices += 1
+            self.assertEqual(matrices, quant["num_modules"])
+            STATS["weight_accounting"] = "JSON index and packed layout only"
+        else:
+            for shard in ckpt.glob("model-*.safetensors"):
+                with shard.open("rb") as f:
+                    header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+                for name, desc in header.items():
+                    if name.startswith(("lm_head.", "model.language_model.")):
+                        start, end = desc["data_offsets"]
+                        total += (end-start) * (2 if name.endswith("norm.weight") else 1)
         for n, hybrid, budget in ((262144, 1165918208, 15.5), (524288, 2256437248, 16.6)):
             s = storage(n)
             self.assertEqual(s["model_bytes"], total)
@@ -1032,6 +1089,8 @@ def controller(p=2047, taps=TAPS, save_logits=True):
     spec.graphs = {m: Mock() for m in SUPPORTED_M}
     spec._native_graphs = {}
     spec._imma_warps = cuda.get_imma_small_n_warps()
+    spec._down_warps = cuda.get_imma_down_warps()
+    spec._imma_config = cuda.get_imma_v6_config()
     return spec
 
 
@@ -1166,8 +1225,8 @@ class Controller(unittest.TestCase):
             self.assertEqual(default["kv_bytes"], five["kv_bytes"])
             for key in ("scratch_bytes", "persistent_bytes"):
                 self.assertEqual(five[key] - default[key], 2 * 2 * native_rows(m) * DIM)
-        self.assertEqual(storage(262144)["scratch_bytes"], 74640068)
-        self.assertEqual(storage(262144, rows=16)["scratch_bytes"], 37320036)
+        self.assertEqual(storage(262144)["scratch_bytes"], 74640068 - 32 * 4096 * 2)
+        self.assertEqual(storage(262144, rows=16)["scratch_bytes"], 37320036 - 16 * 4096 * 2)
         STATS["dflash2_scratch_bytes"] = storage(262144, num_taps=5)["scratch_bytes"]
 
     def test_ids_only_and_trusted_commit(self):
@@ -1398,6 +1457,17 @@ class Controller(unittest.TestCase):
                 self.assertEqual(ext.qkv_cache_262k_m_b1.call_count, 52)
                 self.assertEqual(ext.attention_swa_ring_tree_m_b1.call_count, 39)
                 self.assertEqual(ext.attention_global_q4_tree_m_b1.call_count, 13)
+                self.assertTrue(all(call.args[3] is None for call in ext.qkv_cache_262k_m_b1.call_args_list))
+                for fn in (ext.attention_swa_ring_tree_m_b1, ext.attention_global_q4_tree_m_b1):
+                    for call in fn.call_args_list:
+                        gate = call.args[1]
+                        self.assertEqual((gate.shape, gate.stride(), gate.storage_offset()),
+                                         ((m, 32, 128), (8704, 128, 1), 4608))
+                        self.assertIs(gate._base, spec._work)
+                        self.assertIsNone(call.args[-1])
+                self.assertGreaterEqual(spec._arena.numel(), m * DIM * (1 + FFN // 512))
+                for call in ext.w4a8_dp4a_gemm_m_b1.call_args_list:
+                    self.assertIs(call.kwargs.get("workspace"), spec._arena if call.args[0].size(1) == FFN else None)
                 for i, call in enumerate(ext.residual_norm_quant_m_b1.call_args_list[1::2]):
                     tap = call.args[-1]
                     if i in TAPS:
@@ -1484,8 +1554,13 @@ class Controller(unittest.TestCase):
         spec._native_graphs = {m: spec.graphs[m] for m in NATIVE_M}
         small = spec.graphs[6]
         self.addCleanup(cuda.set_imma_small_n_warps, spec._imma_warps)
-        for warps in (1, 2, 4):
+        self.addCleanup(cuda.set_imma_v6_config, *spec._imma_config)
+        self.addCleanup(cuda.set_imma_down_warps, spec._down_warps)
+        for warps, down, cfg in [(w, 0, spec._imma_config) for w in (1, 2, 4)] + [
+                (4, 2, (True, 4, 1)), (4, 2, (False, 4, 1)), (4, 2, (False, 8, 1)), (4, 2, (False, 8, 2))]:
             cuda.set_imma_small_n_warps(warps)
+            cuda.set_imma_down_warps(down)
+            cuda.set_imma_v6_config(*cfg)
             fresh = Mock()
             def recapture(sizes):
                 self.assertEqual(sizes, (7,))
@@ -1504,11 +1579,29 @@ def cpu_global(capacity, window):
 
 
 @contextmanager
-def host_global_kv():
-    """Compile the actual QKV and commit bodies as x64 CPU functions without linking CUDA."""
+def host_dll(cpp):
+    """Compile x64 CPU functions without linking CUDA."""
     from _ctypes import FreeLibrary
     from fast_muse_262k.build_ext import MSVC, KIT, SDK, CUDA
 
+    cc = MSVC / "bin/Hostx64/x64"
+    inc = [MSVC / "include", KIT / "Include" / SDK / "ucrt", CUDA / "include"]
+    libs = [MSVC / "lib/x64", *(KIT / "Lib" / SDK / d / "x64" for d in ("ucrt", "um"))]
+    env = dict(os.environ, INCLUDE=os.pathsep.join(map(str, inc)), LIB=os.pathsep.join(map(str, libs)))
+    with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+        (Path(tmp) / "probe.cpp").write_text(re.sub(r"#pragma unroll(?: \d+)?", "", cpp), encoding="utf-8")
+        subprocess.run([cc / "cl.exe", "/nologo", "/O2", "/LD", "/MD", "/EHsc", "/std:c++17",
+                        "/utf-8", "/fp:precise", "/WX", "probe.cpp"], env=env, cwd=tmp, check=True)
+        dll = ctypes.CDLL(str(Path(tmp) / "probe.dll"))
+        try:
+            yield dll
+        finally:
+            FreeLibrary(dll._handle)
+
+
+@contextmanager
+def host_global_kv():
+    """Compile the actual QKV and commit bodies as x64 CPU functions."""
     src = (HERE / "muse_262k_cuda.cu").read_text()
 
     def section(begin, end):
@@ -1569,11 +1662,6 @@ extern "C" __declspec(dllexport) void run(void** t, int w, int pitch, int n,
     }
 }
 """
-    cc = MSVC / "bin/Hostx64/x64"
-    inc = [MSVC / "include", KIT / "Include" / SDK / "ucrt", CUDA / "include"]
-    libs = [MSVC / "lib/x64", *(KIT / "Lib" / SDK / d / "x64" for d in ("ucrt", "um"))]
-    env = dict(os.environ, INCLUDE=os.pathsep.join(map(str, inc)), LIB=os.pathsep.join(map(str, libs)))
-
     def args(bank):
         pointers = (ctypes.c_void_p * 6)(*(t.data_ptr() for t in bank))
         return pointers, bank[0].size(-2) - STAGE, bank[2].size(-2)
@@ -1586,16 +1674,411 @@ extern "C" __declspec(dllexport) void run(void** t, int w, int pitch, int n,
         path = (ctypes.c_int * len(slots))(*slots.tolist())
         dll.run(*args(bank), len(slots), None, p, path)
 
-    with tempfile.TemporaryDirectory(dir=HERE) as tmp:
-        (Path(tmp) / "probe.cpp").write_text(cpp.replace("#pragma unroll", ""), encoding="utf-8")
-        subprocess.run([cc / "cl.exe", "/nologo", "/O2", "/LD", "/MD", "/EHsc", "/std:c++17",
-                        "/utf-8", "/fp:precise", "/WX", "probe.cpp"], env=env, cwd=tmp, check=True)
-        dll = ctypes.CDLL(str(Path(tmp) / "probe.dll"))
+    with host_dll(cpp) as dll:
         dll.run.restype = None
-        try:
-            yield stage, commit
-        finally:
-            FreeLibrary(dll._handle)
+        yield stage, commit
+
+
+def host_v6():
+    """Replay the CUDA row bodies on x64. Each sweep resolves another
+    shuffle/shared dependency. This checks arithmetic and indexing, not
+    scheduling or device approximations of rsqrt, exp and div.full.
+    """
+    src = (HERE / "muse_262k_cuda.cu").read_text()
+
+    def section(begin, end):
+        i = src.index(begin)
+        return src[i:src.index(end, i)]
+
+    cpp = r"""
+#include <cstdint>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+using std::min;
+using std::max;
+#define CUDART_INF_F INFINITY
+#define EXPORT extern "C" __declspec(dllexport)
+struct Index { int x, y; } blockIdx, threadIdx, blockDim;
+int site, group;
+float* totals;
+float* inputs;
+float* fp_output;
+void __syncthreads() {}
+float __shfl_sync(unsigned, float x, int src) {
+    static float slots[288][1024];
+    float* row = slots[site++] + (threadIdx.x & ~31);
+    row[threadIdx.x & 31] = x;
+    return row[src];
+}
+float __shfl_xor_sync(unsigned mask, float x, int delta) {
+    return __shfl_sync(mask, x, (threadIdx.x & 31) ^ delta);
+}
+int __reduce_add_sync(unsigned, int x) {
+    static int slots[4][1024];
+    int* row = slots[group++] + (threadIdx.x & ~31);
+    row[threadIdx.x & 31] = x;
+    int sum = 0;
+    for (int i = 0; i < 32; ++i) sum += row[i];
+    return sum;
+}
+float __fdiv_rn(float a, float b) { return a/b; }
+float __fadd_rn(float a, float b) { return a+b; }
+int __float2int_rn(float a) { return int(nearbyintf(a)); }
+float rsqrtf(float a) { return float(1.0/std::sqrt(double(a))); }
+"""
+    cpp += section("using bf =", "void embed(cudaStream_t,")
+    cpp += section("template<int K>\n__device__ __forceinline__ Quant row_at",
+                   "template<int M>\n__global__ __launch_bounds__(1024) void swiglu")
+    cpp += section("constexpr int SWA_SPLITS", "static_assert(GTILE")
+    cpp += section("__device__ __forceinline__ B4 merge_head", "cudaError_t attend(cudaStream_t s,")
+    cpp += "float __fmul_rn(float a, float b) { return a*b; }\n"
+    cpp += section("struct Encoded4 {", "\nvoid qkv(cudaStream_t s,")
+    # Separate shared arrays for the two RMS calls during sequential replay.
+    cpp = cpp.replace("__shared__", "static").replace("__launch_bounds__(1024)", "")
+    cpp = cpp.replace("__device__ __forceinline__ float inv_rms(", "template<int Site=0> float inv_rms(")
+    cpp = cpp.replace("float inv = inv_rms(row, 1e-5f);", "float inv = inv_rms<1>(row, 1e-5f);", 1)
+    cpp = cpp.replace("float mean = __fdiv_rn(total,", "totals[Site*NORM_THREADS+t] = total;\n"
+                      "    float mean = __fdiv_rn(total,")
+    cpp = re.sub(r'asm\("div\.full\.f32 .+?\);', 'inv = 1.f / __half2float(s);', cpp)
+    cpp = cpp.replace("unsigned packed = 0;", "memcpy(inputs + idx*4, v[j], 4*sizeof(float));\n"
+                      "            unsigned packed = 0;")
+    cpp += r"""
+Quant output(void** t) { return {(int8_t*)t[0], (fp16*)t[1], (int*)t[2]}; }
+EXPORT void copy_gate(const bf* raw, bf* gate, int pitch) {
+    for (blockIdx.y=0; blockIdx.y<STAGE; ++blockIdx.y)
+        for (blockIdx.x=9; blockIdx.x<17; ++blockIdx.x)
+            for (threadIdx.x=0; threadIdx.x<128; ++threadIdx.x)
+                qkv_cache_262k_m_b1_kernel<false>(raw, nullptr, nullptr, Cache{}, nullptr, gate, pitch);
+}
+EXPORT void norms(void** t, bool embedding) {
+    inputs = (float*)t[3];
+    totals = (float*)t[4];
+    int64_t token = 0;
+    blockIdx.x = 0;
+    for (int pass = 0; pass < 40; ++pass) {
+        memcpy(t[5], t[6], D*sizeof(bf));
+        for (threadIdx.x = 0; threadIdx.x < NORM_THREADS; ++threadIdx.x) {
+            site = group = 0;
+            if (embedding)
+                embedding_kernel<1>(&token, {(uint8_t*)t[11], (fp16*)t[12], (fp16*)t[13]},
+                                    (float*)t[9], (bf*)t[5], output(t));
+            else
+                residual_kernel<1,true>((bf*)t[5], (bf*)t[7], (float*)t[8], (float*)t[9],
+                                         output(t), (bf*)t[10], D);
+        }
+    }
+}
+EXPORT void attention(void** t, int row, int pitch, int stride, int last, bool save) {
+    inputs = (float*)t[3];
+    blockIdx.x = row;
+    int depth[STAGE] = {};
+    depth[row] = min(row, last);
+    int pos = last - depth[row];
+    Attention att{};
+    att.path.pos = &pos;
+    att.path.depth = depth;
+    att.og = (bf*)t[4];
+    att.out = output(t);
+    for (int pass = 0; pass < 22; ++pass)
+        for (threadIdx.x = 0; threadIdx.x < 1024; ++threadIdx.x) {
+            site = group = 0;
+            if (save) merge_gated_quant_kernel<true>((float*)t[5], stride, att, pitch, (bf*)t[6]);
+            else merge_gated_quant_kernel<false>((float*)t[5], stride, att, pitch, nullptr);
+        }
+    // Independent v5.1 reference. Keep one accumulator per old warp and
+    // materialize BF16 before the separate sigmoid multiply.
+    int nt = min(stride, (last + 32)/32);
+    for (int h = 0; h < 32; ++h) {
+        const float* p = (float*)t[5] + (row*32 + h)*stride*PART;
+        float high = -INFINITY;
+        for (int j=0; j<nt; ++j) high = fmaxf(high, p[j*PART]);
+        float mass[4] = {}, a[4][HEAD] = {};
+        for (int w=0; w<4; ++w)
+            for (int j=w; j<nt; j+=4) {
+                const float* s = p + j*PART;
+                if (s[0] == -INFINITY) continue;
+                float weight = expf(s[0] - high);
+                mass[w] = fmaf(weight, s[1], mass[w]);
+                for (int k=0; k<HEAD; ++k) a[w][k] = fmaf(weight, s[4+k], a[w][k]);
+            }
+        float inv = 1.f/((mass[0]+mass[2]) + (mass[1]+mass[3]));
+        for (int k=0; k<HEAD; ++k) {
+            int i=h*HEAD+k;
+            float y=(a[0][k]+a[2][k])+(a[1][k]+a[3][k]);
+            bf rounded = __float2bfloat16_rn(y*inv);
+            ((bf*)t[7])[i] = rounded;
+            ((float*)t[8])[i] = rb(float(rounded)*sigmoid(float(((bf*)t[9])[i])));
+        }
+    }
+}
+"""
+    cpp += section("__device__ __forceinline__ float corrected", "template<int K, int M, int Warps, bool Prefetch")
+    cpp = cpp.replace("__launch_bounds__(256)", "").replace(
+        "float sc = float(a_sc[m]);", "fp_output[m*D+col] = a.x; fp_output[m*D+col+1] = a.y;\n"
+        "    float sc = float(a_sc[m]);")
+    cpp = cpp.replace("struct WeightGroup", "uint4 stream_load(const uint4* p) { return *p; }\nstruct WeightGroup")
+    cpp += r"""
+template<bool Prefetch>
+void weight_order(const uint4* q4, uint4* out, int n, int G, int splits) {
+    int Groups = G/splits, row = 0;
+    for (int r = 0; r < n; ++r) for (int c = 0; c < 4; ++c)
+    for (int begin = 0; begin < G; begin += Groups) {
+"""
+    cpp += section("[[maybe_unused]] WeightGroup pending;", "int j = (row + 2*c)*G + g;")
+    cpp += r"""
+            out[(r*G+g)*8+c] = w.lo;
+            out[(r*G+g)*8+c+4] = w.hi;
+        }
+    }
+}
+EXPORT void weights(const uint4* src, uint4* dst, int n, int G, int splits, bool prefetch) {
+    if (prefetch) weight_order<true>(src, dst, n, G, splits);
+    else weight_order<false>(src, dst, n, G, splits);
+}
+template<int M>
+void split(void** t, int n) {
+    const int G = FF/256;
+    auto dots = (int*)t[0], sums = (int*)t[1];
+    auto sc = (fp16*)t[2], off = (fp16*)t[3];
+    auto work = (float*)t[5];
+    fp_output = (float*)t[6];
+    for (int m=0; m<M; ++m) for (int col=0; col<n; col+=2) {
+        float acc[2] = {};
+        for (int g=0; g<G; ++g) {
+            float operand[2];
+            for (int c=0; c<2; ++c) {
+                int index = (col+c)*G+g, sum = sums[m*G+g];
+                operand[c] = corrected(dots[(g*M+m)*n+col+c]-8*sum, sum, float(off[index]));
+                if (g<DOWN_HALF) acc[c] = fmaf(float(sc[index]), operand[c], acc[c]);
+            }
+            if (g>=DOWN_HALF)
+                save_pair<M>(work, g-DOWN_HALF+1, col&~7, m, (col&7)/2, operand[0], operand[1]);
+        }
+        save_pair<M>(work, 0, col&~7, m, (col&7)/2, acc[0], acc[1]);
+    }
+    blockIdx.x = 0;
+    blockDim.x = 256;
+    for (threadIdx.x = 0; threadIdx.x < M*n/2; ++threadIdx.x)
+        finish_down_kernel<M>((float2*)work, sc, (fp16*)t[4], (bf*)t[7]);
+}
+EXPORT void down(void** t, int m, int n) {
+    switch(m) {
+        case 8: split<8>(t,n); break;
+        case 12: split<12>(t,n); break;
+        case 16: split<16>(t,n); break;
+        case 24: split<24>(t,n); break;
+        case 32: split<32>(t,n); break;
+    }
+}
+template<int MaxStage>
+void visit(int split, int warp, int p, int m, Attention att, int* hits) {
+"""
+    cpp += section("// For a short prefix", "stage_nodes(tile, att, p, m, split);")
+    cpp += section("for (int candidate = warp; candidate < m; candidate += step)",
+                   "int h = candidate * 32 + bank * 16;")
+    cpp += r"""
+        ++hits[candidate*SWA_SPLITS+split];
+    }
+}
+EXPORT void schedule(int p, int m, const int* depths, int* hits) {
+    Attention att{};
+    att.path.depth = depths;
+    for (int split=0; split<SWA_SPLITS; ++split)
+        for (int warp=0; warp<(m>16 ? 16 : max(4,m)); ++warp) {
+            if (m>16) visit<STAGE>(split, warp, p, m, att, hits);
+            else visit<CANDIDATES>(split, warp, p, m, att, hits);
+        }
+}
+"""
+    return host_dll(cpp)
+
+
+def host_ptrs(*tensors):
+    assert all(t.is_contiguous() and t.device.type == "cpu" for t in tensors)
+    return (ctypes.c_void_p * len(tensors))(*(t.data_ptr() for t in tensors))
+
+
+class VerifierV6(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = cls.enterClassContext(host_v6())
+        for name in ("norms", "attention", "weights", "down", "schedule", "copy_gate"):
+            getattr(cls.lib, name).restype = None
+
+    def setUp(self):
+        self.elements = 0
+        self.gen = torch.Generator().manual_seed(62089)
+
+    def same(self, actual, expected):
+        self.assertEqual((actual.dtype, actual.shape), (expected.dtype, expected.shape))
+        a, b = (x.reshape(-1).contiguous().view(torch.uint8) for x in (actual, expected))
+        self.assertEqual(int((a != b).sum()), 0, f"byte differences in {actual.dtype} {actual.shape}")
+        self.elements += actual.numel()
+
+    @staticmethod
+    def act(m, k):
+        return (torch.full((m, k), -128, dtype=torch.int8), torch.zeros(m, dtype=torch.float16),
+                torch.full((m, k//256), 65537, dtype=torch.int32), torch.full((k,), torch.nan))
+
+    def check_quant(self, out, row, expected):
+        code, scale, ag, fed = out
+        self.same(fed, expected)
+        want_scale = (expected.abs().max() * (1./127)).clamp_min(2.**-24).half()
+        want_code = (expected * want_scale.float().reciprocal()).round().clamp(-127, 127).to(torch.int8)
+        self.same(scale[row], want_scale)
+        self.same(code[row], want_code)
+        self.same(ag[row], want_code.view(-1, 256).sum(-1, dtype=torch.int32))
+        self.assertTrue((code[:row] == -128).all())
+
+    @staticmethod
+    def rms(row, eps):
+        # Independent v5.1 tree. BF16 squares here are exactly representable
+        # in FP32, so this ordered add has one rounding per original FMA.
+        lanes = torch.zeros(128)
+        for group in row.float().view(13, 128, 4):
+            for values in group.unbind(1):
+                lanes += values * values
+        lanes = lanes.view(4, 32)
+        for d in (16, 8, 4, 2, 1):
+            lanes = lanes[:, :d] + lanes[:, d:]
+        a, b, c, d = lanes.flatten()
+        total = (a + c) + (b + d)
+        inv = (total / DIM + eps).double().rsqrt().float()
+        return total, row.float() * inv
+
+    def test_residual_and_embedding(self):
+        rand = lambda *s: torch.randn(s, generator=self.gen)
+        for embedding in (False, True):
+            for case in ("zero", "random", "tail"):
+                original, y = rand(DIM).bfloat16(), rand(DIM).bfloat16()
+                post, pre = rand(DIM), rand(DIM)
+                if case == "random":
+                    post, pre = rand(DIM+1)[1:], rand(DIM+3)[3:]
+                bits = torch.randint(0, 256, (DIM//2,), dtype=torch.uint8, generator=self.gen)
+                sc, off = rand(26).abs().half(), (rand(26)-8).half()
+                if case == "zero":
+                    original.zero_()
+                    y.zero_()
+                    sc.zero_()
+                if case == "tail":
+                    post[-1] = pre[-1] = 32
+                    y[-512:] *= 32
+                    sc[-2:] *= 32
+                x, tap = torch.empty_like(original), torch.full_like(original, torch.nan)
+                out, totals = self.act(1, DIM), torch.empty(2, 512)
+                self.lib.norms(host_ptrs(*out, totals, x, original, y, post, pre, tap, bits, sc, off), embedding)
+                if embedding:
+                    nibbles = torch.stack((bits & 15, bits >> 4), 1).view(26, 256)
+                    data = ((nibbles.float() + off.float()[:, None]) * sc.float()[:, None]).bfloat16()
+                    first, v = self.rms(data.flatten(), 1e-5)
+                    residual = v.bfloat16()
+                else:
+                    first, v = self.rms(y, 1e-8)
+                    residual = original + (v * post).bfloat16()
+                    self.same(tap, residual)
+                self.same(x, residual)
+                second, v = self.rms(residual, 1e-5)
+                self.same(totals, torch.stack((first, second))[:, None].expand_as(totals))
+                self.check_quant(out, 0, (v * pre).bfloat16().float())
+        STATS["v6_norm"] = dict(elements=self.elements, bit_mismatches=0, threads=512, chains=128, ag=26)
+
+    def test_merge_gated_quant(self):
+        # Poison all unproduced split rows and holes with NaN. Test actual
+        # head/row indexing with offsets into a non-contiguous QKVG tensor.
+        raw = torch.randn(STAGE, 8704, generator=self.gen).bfloat16()
+        gate = raw[:, 4608:]
+        dense = gate.contiguous()
+        frozen = raw.clone()
+        self.assertEqual(gate.stride(), (8704, 1))
+        for pitch in (4096, 8704):
+            dst = torch.full((STAGE, pitch), torch.nan, dtype=raw.dtype)
+            self.lib.copy_gate(ctypes.c_void_p(raw.data_ptr()), ctypes.c_void_p(dst.data_ptr()), pitch)
+            self.same(dst[:, :4096], dense)
+            self.assertTrue(dst[:, 4096:].isnan().all())
+        cases = [(64, 0), (64, 31), (64, 32), (64, 512), (64, 543), (64, 1023),
+                 (64, 1024), (64, 2046), (64, 2048), (128, 512), (128, 4094), (128, 262145)]
+        for stride, last in cases:
+            row = min(last, 31 if last == 543 else 2)
+            n = min(stride, last // 32 + 1)
+            parts = torch.full((row+1, 32, stride, 132), torch.nan)
+            active = parts[row, :, :n]
+            active.normal_(generator=self.gen)
+            active[:, :, 1].abs_().add_(1.)
+            if last == 1024:
+                active[:, 4].fill_(torch.nan)
+                active[:, 4, 0] = -torch.inf
+            for pitch, og, save in ((4096, dense, True), (8704, gate, False)):
+                out = self.act(row+1, 4096)
+                values = torch.full((row+1, 4096), torch.nan, dtype=torch.bfloat16)
+                expected, gated = torch.empty_like(values[0]), torch.empty(4096)
+                t = host_ptrs(*out, og[0], parts, values, expected, gated, dense[row])
+                self.lib.attention(t, row, pitch, stride, last, save)
+                if save:
+                    self.same(values[row], expected)
+                else:
+                    self.assertTrue(values.isnan().all())
+                self.check_quant(out, row, gated)
+        self.same(raw, frozen)
+        STATS["v6_merge"] = dict(elements=self.elements, bit_mismatches=0, cases=len(cases),
+                                 strides=[4096, 8704], swa_splits_p512=17)
+
+    def test_swa_short_schedule(self):
+        splits = torch.arange(WINDOW//32)
+        positions = [*range(WINDOW + 1), 4095, 4096, 262144, 524288, 1048576]
+        for m in NATIVE_M:
+            # Arbitrary slot order. At M=32 include an ancestor in the
+            # opposite CTA for every candidate in the first 16 slots.
+            depth = torch.arange(m-1, -1, -1, dtype=torch.int32)
+            hits = torch.empty(m, len(splits), dtype=torch.int32)
+            for p in positions:
+                hits.zero_()
+                self.lib.schedule(p, m, ctypes.c_void_p(depth.data_ptr()), ctypes.c_void_p(hits.data_ptr()))
+                expected = splits * 32 <= p + depth[:, None]
+                self.assertTrue(torch.equal(hits, expected.int()), (p, m))
+        STATS["v6_swa"] = dict(positions=len(positions), native_m=NATIVE_M, missing_or_duplicate=0)
+
+    def test_weight_order_and_split_down(self):
+        # Feed the actual lookahead schedule to the lane-table reconstruction,
+        # then check both halves against an uncentered serial projection.
+        schedules = 0
+        for k in (4096, DIM, FFN):
+            n, groups = (64 if k == DIM else 32), k // 256
+            q = torch.randint(16, (n, groups, 256), dtype=torch.uint8, generator=self.gen)
+            packed = q[..., :128] | (q[..., 128:] << 4)
+            fetched = torch.empty_like(packed)
+            for prefetch, splits in product((False, True), (1, 2) if k == FFN else (1,)):
+                fetched.fill_(255)
+                self.lib.weights(ctypes.c_void_p(packed.data_ptr()), ctypes.c_void_p(fetched.data_ptr()),
+                                 n, groups, splits, prefetch)
+                self.same(fetched, packed)
+                schedules += 1
+            x = torch.randint(-127, 128, (STAGE, groups, 256), dtype=torch.int8, generator=self.gen)
+            independent = torch.stack([(q.int()*row.int()).sum(-1, dtype=torch.int32).T for row in x], 1)
+            if k != FFN:
+                self.same(imma_group_dots(x, fetched, 8 if k == DIM else 4), independent)
+                continue
+            sc = (torch.rand(n, groups, generator=self.gen)*.25).half()
+            off = (torch.randn(n, groups, generator=self.gen)*2-8).half()
+            act = torch.rand(STAGE, generator=self.gen).half()
+            fp, bf = ordered_projection(independent, x, sc, off, act)
+            workspace = torch.empty(1 + groups//2, STAGE, DIM)
+            for m in build_ext.IMMA_M:
+                sums = x[:m].sum(-1, dtype=torch.int32)
+                for warps in (1, 2, 4):
+                    dots = imma_group_dots(x[:m], fetched, warps)
+                    self.same(dots, independent[:, :m])
+                    actual = torch.full((m, DIM), torch.nan)
+                    rounded = actual.bfloat16()
+                    t = host_ptrs(dots, sums, sc, off, act, workspace.fill_(torch.nan), actual, rounded)
+                    self.lib.down(t, m, n)
+                    self.same(actual[:, :n], fp[:m])
+                    self.same(rounded[:, :n], bf[:m])
+                    self.assertTrue(actual[:, n:].isnan().all())
+        STATS["v6_imma"] = dict(elements=self.elements, bit_mismatches=0, weight_schedules=schedules,
+                                down_split_k=2, groups_per_half=FFN//512, tested_columns=n)
 
 
 def cpu_stage_global(bank, k, v):

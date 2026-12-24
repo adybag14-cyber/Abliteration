@@ -59,7 +59,8 @@ def storage(max_seq_len, rows=STAGE, num_taps=len(TAPS), bf16_window: int = 0):
     r = native_rows(rows)
     arena = r * max(VOCAB * 6, 32 * 128 * 132 * 4)
     # Per row: token, mask, padding mask, depth, ID, BF16 work and quantization.
-    scratch = (arena + 4 + r * (8 + 3 * 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 8192)
+    # Only Q needs separate storage. The output gate is a view into QKVG.
+    scratch = (arena + 4 + r * (8 + 3 * 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 4096)
                                 + FFN + 2 + 4 * (FFN // 256)))
     return dict(model_bytes=model, swa_bytes=ring, global_bf16_bytes=prefix, global_q4_bytes=archive,
                 global_bytes=packed, kv_bytes=ring + packed,
