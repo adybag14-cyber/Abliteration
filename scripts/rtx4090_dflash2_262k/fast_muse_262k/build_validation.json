@@ -5,8 +5,8 @@
   "msvc": "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.52.37025\\bin\\Hostx64\\x64",
   "sdk": "10.0.26100.0",
   "arch": "sm_89",
-  "source_sha256": "418b8347f69215309764534c7dc413729098dd9942645a464cabb5b954a85bac",
-  "binary_sha256": "e127bc780bfd1066c47a6d4da62f2e3dffff12233e93ed33886bebbbefb81f55",
+  "source_sha256": "f874e097bd95608ff04a94fd14b8a47cbc567e0aa0d31a3f5fe7e6493a0a4432",
+  "binary_sha256": "32bdb046edeef5d059632e727694f941fe0e76edaf014542c58360647195f143",
   "kernels": 215,
   "spill_stores_bytes": 0,
   "spill_loads_bytes": 0,
@@ -2688,148 +2688,148 @@
   },
   "softcap": [
     {
-      "name": "_ZN4spec14softcap_kernelILi32ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi32ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 32,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi24ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi24ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 24,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi16ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi16ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 16,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi12ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi12ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 12,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi8ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi8ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 8,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi6ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi6ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 6,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi4ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi4ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 4,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi2ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi2ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 2,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi1ELb0EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi1ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 1,
       "save_logits": false,
       "logits_stores": 0,
       "id_stores": 1,
-      "registers": 22
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi32ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi32ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 32,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi24ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi24ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 24,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi16ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi16ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 16,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi12ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi12ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 12,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi8ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi8ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 8,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi6ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi6ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 6,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi4ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi4ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 4,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi2ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi2ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 2,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     },
     {
-      "name": "_ZN4spec14softcap_kernelILi1ELb1EEEvPK13__nv_bfloat16PfPx",
+      "name": "_ZN4spec14softcap_kernelILi1ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b",
       "m": 1,
       "save_logits": true,
-      "logits_stores": 3,
+      "logits_stores": 5,
       "id_stores": 1,
-      "registers": 27
+      "registers": 62
     }
   ],
   "registers": {
@@ -2981,24 +2981,24 @@
     "_ZN4spec11gemv_kernelILi4096ELi8ELi2EEEvPK5uint4PK6__halfPK4int2S3_PK7__half2SC_P13__nv_bfloat16": 44,
     "_ZN4spec11gemv_kernelILi6656ELi8ELi1EEEvPK5uint4PK6__halfPK4int2S3_PK7__half2SC_P13__nv_bfloat16": 40,
     "_ZN4spec11gemv_kernelILi6656ELi4ELi1EEEvPK5uint4PK6__halfPK4int2S3_PK7__half2SC_P13__nv_bfloat16": 40,
-    "_ZN4spec14softcap_kernelILi32ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi24ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi16ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi12ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi8ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi6ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi4ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi2ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi1ELb0EEEvPK13__nv_bfloat16PfPx": 22,
-    "_ZN4spec14softcap_kernelILi32ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi24ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi16ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi12ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi8ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi6ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi4ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi2ELb1EEEvPK13__nv_bfloat16PfPx": 27,
-    "_ZN4spec14softcap_kernelILi1ELb1EEEvPK13__nv_bfloat16PfPx": 27,
+    "_ZN4spec14softcap_kernelILi32ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi24ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi16ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi12ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi8ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi6ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi4ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi2ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi1ELb0EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi32ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi24ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi16ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi12ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi8ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi6ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi4ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi2ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
+    "_ZN4spec14softcap_kernelILi1ELb1EEEvPK13__nv_bfloat16PfPxPKiS7_b": 62,
     "_ZN4spec13swiglu_kernelILi32EEEvPK13__nv_bfloat16NS_5QuantE": 42,
     "_ZN4spec13swiglu_kernelILi24EEEvPK13__nv_bfloat16NS_5QuantE": 42,
     "_ZN4spec13swiglu_kernelILi16EEEvPK13__nv_bfloat16NS_5QuantE": 42,

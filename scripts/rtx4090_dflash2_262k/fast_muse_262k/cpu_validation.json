@@ -208,12 +208,14 @@
     "duplicate_kv_tiles": 0,
     "grid_z": 1
   },
-  "binary_sha256": "e127bc780bfd1066c47a6d4da62f2e3dffff12233e93ed33886bebbbefb81f55",
+  "softcap_max_shared_bytes": 21264,
+  "softcap_max_registers": 62,
+  "binary_sha256": "32bdb046edeef5d059632e727694f941fe0e76edaf014542c58360647195f143",
   "kernel_count": 215,
   "offline_triton_attention": {
     "swa": {
-      "registers": 125,
-      "shared": 28800,
+      "registers": 128,
+      "shared": 57344,
       "spill_stores": 0,
       "spill_loads": 0,
       "stack_bytes": 0,
@@ -221,8 +223,26 @@
       "stl_count": 0
     },
     "hybrid": {
-      "registers": 128,
-      "shared": 36992,
+      "registers": 230,
+      "shared": 73728,
+      "spill_stores": 0,
+      "spill_loads": 0,
+      "stack_bytes": 0,
+      "ldl_count": 0,
+      "stl_count": 0
+    },
+    "split": {
+      "registers": 175,
+      "shared": 73728,
+      "spill_stores": 0,
+      "spill_loads": 0,
+      "stack_bytes": 0,
+      "ldl_count": 0,
+      "stl_count": 0
+    },
+    "merge": {
+      "registers": 80,
+      "shared": 0,
       "spill_stores": 0,
       "spill_loads": 0,
       "stack_bytes": 0,
@@ -832,6 +852,90 @@
     "committed_bf16_bit_mismatches": 0,
     "serial_packed_byte_mismatches": 0
   },
+  "sampling_chi_square": {
+    "temp1": {
+      "draws": 32768,
+      "df": 8,
+      "chi2": 6.528708189444833,
+      "retained": [
+        2,
+        8,
+        3,
+        5,
+        6,
+        0,
+        1,
+        4,
+        7
+      ]
+    },
+    "temp0.5": {
+      "draws": 32768,
+      "df": 8,
+      "chi2": 7.613238433219117,
+      "retained": [
+        2,
+        8,
+        3,
+        5,
+        6,
+        0,
+        1,
+        4,
+        7
+      ]
+    },
+    "top_k": {
+      "draws": 32768,
+      "df": 3,
+      "chi2": 3.9252482276645626,
+      "retained": [
+        2,
+        8,
+        3,
+        5
+      ]
+    },
+    "top_p": {
+      "draws": 32768,
+      "df": 5,
+      "chi2": 5.66096252093353,
+      "retained": [
+        2,
+        8,
+        3,
+        5,
+        6,
+        0
+      ]
+    },
+    "combined": {
+      "draws": 32768,
+      "df": 2,
+      "chi2": 5.424531158346868,
+      "retained": [
+        2,
+        8,
+        3
+      ]
+    }
+  },
+  "sampling_tree_joint": {
+    "draws": 32768,
+    "df": 8,
+    "chi2": 4.88702965297006,
+    "counts": [
+      4667,
+      2753,
+      7700,
+      1425,
+      2950,
+      2751,
+      5049,
+      3407,
+      2066
+    ]
+  },
   "v6_merge": {
     "elements": 786840,
     "bit_mismatches": 0,
@@ -872,7 +976,7 @@
     "groups_per_half": 39,
     "tested_columns": 32
   },
-  "tests_run": 47,
+  "tests_run": 62,
   "cuda_visible_devices": "-1",
   "torch_cuda_initialized": false,
   "passed": true

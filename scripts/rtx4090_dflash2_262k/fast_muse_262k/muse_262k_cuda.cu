@@ -4,7 +4,10 @@
 // This translation unit is compiled once by nvcc for the kernels and
 // once by cl /DMUSE_BINDINGS for the PyTorch entry points. The engine supplies
 // all storage. Launches use the current PyTorch stream, including at capture.
+#include <cfloat>
 #include <cstdint>
+#include <cmath>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -80,7 +83,7 @@ void set_imma_v6_config(ImmaConfig);
 ImmaConfig get_imma_v6_config();
 void residual(cudaStream_t, int, bf*, const bf*, const float*, const float*, Quant, bf*, int);
 void swiglu(cudaStream_t, int, const bf*, Quant);
-void head(cudaStream_t, int, const bf*, float*, int64_t*);
+void head(cudaStream_t, int, const bf*, float*, int64_t*, const int*, const int*, bool);
 
 void qkv(cudaStream_t, int, const bf*, const float*, const float*, Cache, bf*, bf*, int);
 cudaError_t attend(cudaStream_t, int, Attention, float*, bf*, int);
@@ -1786,6 +1789,10 @@ cudaError_t attend(cudaStream_t s, int m, Attention att, float* parts, bf* value
     return cudaSuccess;
 }
 
+#endif  // !MUSE_BINDINGS
+
+// The host diagnostic uses one scalar worker over already softcapped scores.
+// It shares the counter, comparison, histogram refinement and CDF with SM89.
 struct Best {
     float score;
     int idx;
@@ -1797,6 +1804,325 @@ __device__ __forceinline__ Best better(Best a, Best b) {
     if (b.score > a.score || (b.score == a.score && b.idx < a.idx)) return b;
     return a;
 }
+
+struct SampleRng {
+    uint32_t lo, hi, pos, row, prefill;
+
+    __device__ __forceinline__ uint4 operator()(uint32_t j) const {
+        uint4 c = make_uint4(pos, row, j, prefill);
+        uint32_t a = lo, b = hi;
+        constexpr uint32_t M0 = 0xD2511F53u, M1 = 0xCD9E8D57u;
+#ifndef MUSE_BINDINGS
+        #pragma unroll
+#endif
+        for (int round = 0; round < 10; ++round) {
+#ifdef MUSE_BINDINGS
+            uint32_t h0 = uint32_t((uint64_t(M0) * c.x) >> 32);
+            uint32_t h1 = uint32_t((uint64_t(M1) * c.z) >> 32);
+#else
+            uint32_t h0 = __umulhi(M0, c.x), h1 = __umulhi(M1, c.z);
+#endif
+            c = make_uint4(h1 ^ c.y ^ a, M1 * c.z, h0 ^ c.w ^ b, M0 * c.x);
+            a += 0x9E3779B9u;
+            b += 0xBB67AE85u;
+        }
+        return c;
+    }
+};
+
+__device__ __forceinline__ float gumbel(uint32_t r) {
+    // The top midpoints round to 1 in FP32. Evaluate log(1 - tail) from
+    // the complementary word there, retaining all the extreme order statistics.
+    if (r >= 0xfff00000u) {
+        float tail = fmaf(float(~r), 0x1p-32f, 0x1p-33f);
+        return -logf(-log1pf(-tail));
+    }
+    float u = fmaf(float(r), 0x1p-32f, 0x1p-33f);
+    return -logf(-logf(u));
+}
+
+struct Noisy {
+    Best token;
+    float noise;
+};
+
+__device__ __forceinline__ Noisy better_noisy(Noisy a, Noisy b, float inv) {
+    // Compare y/T + G by differences. At very small T, materializing y/T
+    // first would erase the random tie break or even overflow both scores.
+    float d = fmaf(b.token.score - a.token.score, inv, b.noise - a.noise);
+    if (isnan(b.token.score)) return (!isnan(a.token.score) || b.token.idx < a.token.idx) ? b : a;
+    return (d > 0.f || (d == 0.f && b.token.idx < a.token.idx)) ? b : a;
+}
+
+__device__ __forceinline__ bool in_prefix(float y, int i, Best cut) {
+    return y > cut.score || (y == cut.score && i <= cut.idx);
+}
+
+__device__ __forceinline__ int score_bin(float y) {
+    int b = int((y + 20.f) * (2047.f / 40.f));
+    return b < 0 ? 0 : (b > 2047 ? 2047 : b);
+}
+
+// Scores in one coarse bin need not tie. Bisect in FP32 key space to
+// bound refinement even for subnormals. Treat both signed zeros alike.
+__device__ __forceinline__ unsigned score_key(float y) {
+    unsigned bits;
+    memcpy(&bits, &y, sizeof(bits));
+    return y < 0.f ? ~bits : (bits | 0x80000000u);
+}
+
+#ifdef MUSE_BINDINGS
+constexpr int SAMPLE_THREADS = 1;
+__forceinline int worker() { return 0; }
+__forceinline void barrier() {}
+template<class T> T accumulate_bin(T* dst, T value) {
+    T old = *dst;
+    *dst += value;
+    return old;
+}
+struct SampleRow {
+    const float* data;
+    int size;
+    float operator[](int i) const { return data[i]; }
+};
+#else
+constexpr int SAMPLE_THREADS = 1024;
+__device__ __forceinline__ int worker() { return threadIdx.x; }
+__device__ __forceinline__ void barrier() { __syncthreads(); }
+template<class T> __device__ __forceinline__ T accumulate_bin(T* dst, T value) {
+    return atomicAdd(dst, value);
+}
+__device__ __forceinline__ float softcap(bf v) {
+    // Rereads must see precisely the stored FP32 value. Contracting the
+    // final multiply into y - peak would even change the maximum's weight.
+    return __fmul_rn(tanhf(float(v) * float(0.19611613513818404 / 20.0)), 20.f);
+}
+struct SampleRow {
+    const bf* data;
+    static constexpr int size = VOCAB;
+    __device__ __forceinline__ float operator[](int i) const { return softcap(data[i]); }
+};
+#endif
+
+struct SampleBlock {
+    uint32_t hist[2048];
+    float bin_mass[2048];
+    Best sorted[512];
+    double partial[32];
+    int cut, count;
+    unsigned next;
+
+    // Only fixed-order reductions decide membership. Unordered FP32 atomic
+    // sums are a search hint, never a probability or a final threshold.
+    template<bool Max = false>
+    __device__ __forceinline__ double reduce(double x) {
+#ifndef MUSE_BINDINGS
+        int lane = worker() & 31;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            double b = __shfl_xor_sync(FULL, x, d);
+            x = Max ? fmax(x, b) : x + b;
+        }
+        if (!lane) partial[worker() >> 5] = x;
+        barrier();
+        x = partial[lane];
+        barrier();
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            double b = __shfl_xor_sync(FULL, x, d);
+            x = Max ? fmax(x, b) : x + b;
+        }
+#endif
+        return x;
+    }
+
+    __device__ __forceinline__ void sort_prefix(int n) {
+        int width = 1;
+        while (width < n) width <<= 1;
+        for (int i = n + worker(); i < width; i += SAMPLE_THREADS)
+            sorted[i] = {-FLT_MAX, VOCAB};
+        barrier();
+        // One thread owns both ends of a compare/exchange pair.
+        for (int k = 2; k <= width; k <<= 1) {
+            for (int d = k >> 1; d; d >>= 1) {
+                for (int t = worker(); t < width / 2; t += SAMPLE_THREADS) {
+                    int i = 2 * t - (t & (d - 1));
+                    Best a = sorted[i], b = sorted[i+d];
+                    bool swap = b.score > a.score || (b.score == a.score && b.idx < a.idx);
+                    if (swap != bool(i & k)) {
+                        sorted[i] = b;
+                        sorted[i+d] = a;
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+};
+static_assert(sizeof(SampleBlock) + 32 * (sizeof(Best) + sizeof(Noisy)) <= 24 * 1024);
+
+// Select the exact last member of an oversized prefix. First isolate a
+// distinct score, then select the required occurrence in vocabulary order.
+__device__ __forceinline__ Best refine_cut(SampleBlock& s, SampleRow row, float lo, float hi,
+                                            float peak, float inv, bool by_count, double target) {
+    int t = worker();
+    while (lo < hi) {
+        unsigned low = score_key(lo), mid = low + ((score_key(hi) - low) >> 1);
+        float upper = FLT_MAX, lower = -FLT_MAX;
+        double above = 0;
+        for (int i = t; i < row.size; i += SAMPLE_THREADS) {
+            float y = row[i];
+            if (score_key(y) > mid) {
+                upper = fminf(upper, y);
+                above += by_count ? 1.f : expf((y - peak) * inv);
+            } else {
+                lower = fmaxf(lower, y);
+            }
+        }
+        if (s.reduce(above) >= target) lo = -float(s.reduce<true>(-upper));
+        else hi = float(s.reduce<true>(lower));
+    }
+
+    for (int i = t; i < 2048; i += SAMPLE_THREADS) s.hist[i] = 0;
+    barrier();
+    double above = 0;
+    for (int i = t; i < row.size; i += SAMPLE_THREADS) {
+        float y = row[i];
+        if (y == lo) accumulate_bin(&s.hist[i >> 7], 1u);
+        if (y > lo) above += by_count ? 1.f : expf((y - peak) * inv);
+    }
+    above = s.reduce(above);
+    if (!t) {
+        double weight = by_count ? 1.f : expf((lo - peak) * inv);
+        // Find the group of 128 IDs containing the last retained tie.
+        unsigned ties = 0;
+        s.cut = row.size - 1;
+        for (int g = 0; g * 128 < row.size; ++g) {
+            if (above + (ties + s.hist[g]) * weight >= target) {
+                for (int i = g * 128; i < (g + 1) * 128 && i < row.size; ++i) {
+                    if (row[i] == lo && above + (++ties) * weight >= target) {
+                        s.cut = i;
+                        break;
+                    }
+                }
+                break;
+            }
+            ties += s.hist[g];
+        }
+    }
+    barrier();
+    return {lo, s.cut};
+}
+
+// Return true with a final CDF sample, or false with the exact inclusive
+// cutoff for a restricted Gumbel draw. No vocabulary-sized FP32 allocation.
+__device__ __forceinline__ bool filter_row(SampleBlock& s, SampleRow row, float peak, float inv,
+                                           int k, float p, SampleRng rng, Best& result) {
+    int t = worker();
+    double target = k;
+    if (!k) {
+        double total = 0;
+        for (int i = t; i < row.size; i += SAMPLE_THREADS) {
+            float y = row[i], w = expf((y - peak) * inv);
+            accumulate_bin(&s.bin_mass[score_bin(y)], w);
+            total += w;
+        }
+        target = s.reduce(total) * p;
+    }
+    if (!t) {
+        double sum = 0;
+        s.next = 0;
+        s.count = 0;
+        for (int b = 2047; b >= 0; --b) {
+            s.count += s.hist[b];
+            sum += k ? float(s.hist[b]) : s.bin_mass[b];
+            if (sum >= target || b == 0) {
+                s.cut = b;
+                break;
+            }
+        }
+    }
+    barrier();
+    int bin = s.cut, n = s.count;
+    Best limit{-FLT_MAX, 0};
+    if (!k || n > 512) {
+        // Check the mass on BOTH sides of the hint. This corrects even a
+        // rounded atomic sum exactly on a nucleus boundary. Count selection
+        // already knows its bin and only needs extrema for crowded bins.
+        int first = 0, last = 2047;
+        float lo, hi;
+        for (;;) {
+            double above = 0, included = 0;
+            lo = FLT_MAX;
+            hi = -FLT_MAX;
+            int count = 0;
+            for (int i = t; i < row.size; i += SAMPLE_THREADS) {
+                float y = row[i];
+                int b = score_bin(y);
+                if (b >= bin) {
+                    ++count;
+                    double w = k ? 1.f : expf((y - peak) * inv);
+                    included += w;
+                    if (b > bin) above += w;
+                    else {
+                        lo = fminf(lo, y);
+                        hi = fmaxf(hi, y);
+                    }
+                }
+            }
+            if (k) break;
+            if (s.reduce(above) >= target) first = bin + 1;
+            else if (s.reduce(included) < target) last = bin - 1;
+            else {
+                n = int(s.reduce(count));
+                break;
+            }
+            bin = (first + last) / 2;
+        }
+        if (n > 512) {
+            lo = -float(s.reduce<true>(-lo));
+            hi = float(s.reduce<true>(hi));
+            limit = refine_cut(s, row, lo, hi, peak, inv, k != 0, target);
+            if (!k) {
+                result = limit;
+                return false;
+            }
+        }
+    }
+    for (int i = t; i < row.size; i += SAMPLE_THREADS) {
+        float y = row[i];
+        if (n > 512 ? in_prefix(y, i, limit) : score_bin(y) >= bin) {
+            unsigned slot = accumulate_bin(&s.next, 1u);
+            if (slot < 512) s.sorted[slot] = {y, i};
+        }
+    }
+    barrier();
+    s.sort_prefix(n > 512 ? k : n);
+    if (k) n = k;
+    for (int i = t; i < n; i += SAMPLE_THREADS)
+        s.bin_mass[i] = expf((s.sorted[i].score - peak) * inv);
+    barrier();
+    if (!t) {
+        // With top-k, top-p is relative to the truncated distribution.
+        // Otherwise target refers to the full row, including omitted bins.
+        if (k) {
+            double total = 0;
+            for (int i = 0; i < n; ++i) total += s.bin_mass[i];
+            target = total * p;
+        }
+        int keep = 1;
+        double mass = s.bin_mass[0];
+        while (keep < n && mass < target) mass += s.bin_mass[keep++];
+        double draw = (double(rng(0xffffffffu).x) + 0.5) * 0x1p-32 * mass;
+        int i = 0;
+        double cumulative = s.bin_mass[0];
+        while (i + 1 < keep && cumulative < draw) cumulative += s.bin_mass[++i];
+        result = s.sorted[i];
+    }
+    return true;
+}
+
+#ifndef MUSE_BINDINGS
 __device__ __forceinline__ Best warp_best(Best a) {
     #pragma unroll
     for (int d = 16; d; d >>= 1) {
@@ -1805,35 +2131,127 @@ __device__ __forceinline__ Best warp_best(Best a) {
     }
     return a;
 }
+
+__device__ __forceinline__ Noisy warp_noisy(Noisy a, float inv) {
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        Noisy b{{__shfl_down_sync(FULL, a.token.score, d), __shfl_down_sync(FULL, a.token.idx, d)},
+                 __shfl_down_sync(FULL, a.noise, d)};
+        a = better_noisy(a, b, inv);
+    }
+    return a;
+}
+
+// Untruncated sampling reads each B4 once and uses all four Philox words.
+// On the large-nucleus path the first pass already saved the clean logits.
+template<bool SaveLogits, bool Restricted>
+__device__ __forceinline__ Best noisy_max(const bf* raw, float* logits, float inv, SampleRng rng,
+                                         Best cut, Best* winners) {
+    int t = threadIdx.x;
+    Noisy best{{-CUDART_INF_F, VOCAB}, 0.f};
+    #pragma unroll 1
+    for (int j = t; j < VOCAB / 4; j += 1024) {
+        int src = blockIdx.x * (VOCAB / 4) + j;
+        B4 r = load4(raw, src);
+        uint4 c = rng(j);
+        uint32_t words[4] = {c.x, c.y, c.z, c.w};
+        float y[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int id = 4 * j + i;
+            y[i] = softcap(r.v[i]);
+            if (!Restricted || in_prefix(y[i], id, cut))
+                best = better_noisy(best, {{y[i], id}, gumbel(words[i])}, inv);
+        }
+        if constexpr (SaveLogits && !Restricted)
+            reinterpret_cast<float4*>(logits)[src] = make_float4(y[0], y[1], y[2], y[3]);
+    }
+    __shared__ float noise[32];
+    best = warp_noisy(best, inv);
+    if (!(t & 31)) {
+        winners[t >> 5] = best.token;
+        noise[t >> 5] = best.noise;
+    }
+    __syncthreads();
+    if (t < 32) best = warp_noisy({winners[t], noise[t]}, inv);
+    return best.token;
+}
+
 // One CTA owns the entire row, so the final reduction needs no atomic
 // initialization or second launch. Ties are broken on the softcapped FP32
 // value (different raw values can saturate to the same score).
 template<int M, bool SaveLogits>
 __global__ __launch_bounds__(1024) void softcap_kernel(
-        const bf* raw, float* logits, int64_t* ids) {
+        const bf* raw, float* logits, int64_t* ids, const int* sample_state,
+        const int* pos_buf, bool is_prefill) {
     int t = threadIdx.x, m = blockIdx.x;
-    Best best{-CUDART_INF_F, VOCAB};
-    #pragma unroll 2
-    for (int j = t; j < VOCAB / 4; j += 1024) {
-        int src = m * (VOCAB / 4) + j;
-        B4 r = load4(raw, src);
-        float y[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            y[i] = tanhf(float(r.v[i]) * float(0.19611613513818404 / 20.0)) * 20.f;
-            best = better(best, {y[i], j * 4 + i});
-        }
-        if constexpr (SaveLogits)
-            reinterpret_cast<float4*>(logits)[src] = make_float4(y[0], y[1], y[2], y[3]);
-    }
     __shared__ Best winners[32];
-    best = warp_best(best);
-    if (!(t & 31)) winners[t >> 5] = best;
-    __syncthreads();
-    if (t < 32) {
-        best = warp_best(winners[t]);
-        if (!t) ids[m] = best.idx;
+    Best best{-CUDART_INF_F, VOCAB};
+    float inv = sample_state ? __int_as_float(sample_state[0]) : 0.f;
+    if (!(inv > 0.f) || !isfinite(inv)) {
+        // v6.1 greedy loop and reduction, including ties and NaN ordering.
+        #pragma unroll 2
+        for (int j = t; j < VOCAB / 4; j += 1024) {
+            int src = m * (VOCAB / 4) + j;
+            B4 r = load4(raw, src);
+            float y[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                y[i] = tanhf(float(r.v[i]) * float(0.19611613513818404 / 20.0)) * 20.f;
+                best = better(best, {y[i], j * 4 + i});
+            }
+            if constexpr (SaveLogits)
+                reinterpret_cast<float4*>(logits)[src] = make_float4(y[0], y[1], y[2], y[3]);
+        }
+        best = warp_best(best);
+        if (!(t & 31)) winners[t >> 5] = best;
+        __syncthreads();
+        if (t < 32) best = warp_best(winners[t]);
+    } else {
+        float p = __int_as_float(sample_state[1]);
+        // Raw binding callers can bypass set_sampling. Never start a
+        // positive-mass search with an invalid target.
+        if (!(p > 0.f && p <= 1.f)) p = 1.f;
+        int k = min(256, max(0, sample_state[2]));
+        uint32_t pos = is_prefill ? uint32_t(sample_state[5]) : (pos_buf ? uint32_t(*pos_buf) : 0u);
+        SampleRng rng{uint32_t(sample_state[3]), uint32_t(sample_state[4]), pos, uint32_t(m),
+                      uint32_t(is_prefill)};
+        if (!k && p >= 1.f) {
+            best = noisy_max<SaveLogits, false>(raw, logits, inv, rng, best, winners);
+        } else {
+            __shared__ SampleBlock s;
+            s.hist[t] = s.hist[t+1024] = 0;
+            if (!k) s.bin_mass[t] = s.bin_mass[t+1024] = 0.f;
+            __syncthreads();
+            #pragma unroll 1
+            for (int j = t; j < VOCAB / 4; j += 1024) {
+                int src = m * (VOCAB / 4) + j;
+                B4 r = load4(raw, src);
+                float y[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    y[i] = softcap(r.v[i]);
+                    atomicAdd(&s.hist[score_bin(y[i])], 1u);
+                    best = better(best, {y[i], 4 * j + i});
+                }
+                if constexpr (SaveLogits)
+                    reinterpret_cast<float4*>(logits)[src] = make_float4(y[0], y[1], y[2], y[3]);
+            }
+            best = warp_best(best);
+            if (!(t & 31)) winners[t >> 5] = best;
+            __syncthreads();
+            if (t < 32) {
+                best = warp_best(winners[t]);
+                if (!t) winners[0] = best;
+            }
+            __syncthreads();
+            best = winners[0];
+            if (!isnan(best.score) &&
+                !filter_row(s, {raw + m * VOCAB}, best.score, inv, k, p, rng, best))
+                best = noisy_max<false, true>(raw, nullptr, inv, rng, best, winners);
+        }
     }
+    if (!t) ids[m] = best.idx;
 }
 
 void embed(cudaStream_t s, int m, const int64_t* tok, Weights w, const float* first, bf* x, Quant a) {
@@ -1853,8 +2271,9 @@ void swiglu(cudaStream_t s, int m, const bf* gu, Quant a) {
     DISPATCH_M(SWIGLU, gu, a);
 #undef SWIGLU
 }
-void head(cudaStream_t s, int m, const bf* raw, float* logits, int64_t* ids) {
-#define HEAD_KERNEL(M, Save) softcap_kernel<M, Save><<<M, 1024, 0, s>>>(raw, logits, ids)
+void head(cudaStream_t s, int m, const bf* raw, float* logits, int64_t* ids,
+          const int* state, const int* pos, bool prefill) {
+#define HEAD_KERNEL(M, Save) softcap_kernel<M, Save><<<M, 1024, 0, s>>>(raw, logits, ids, state, pos, prefill)
     if (logits) { DISPATCH_M(HEAD_KERNEL, true); }
     else { DISPATCH_M(HEAD_KERNEL, false); }
 #undef HEAD_KERNEL
@@ -2170,14 +2589,61 @@ void swiglu_quant_m_b1(T gu, T codes, T a_sc, T ag) {
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void softcap_argmax_m_b1(T raw, Optional logits, T ids) {
+void softcap_argmax_m_b1(T raw, Optional logits, T ids, Optional state, Optional pos, bool prefill) {
     Args a(raw);
     int m = rows(raw, VOCAB);
     a.check(ids, at::kLong, m, 8);
     if (logits) a.check(*logits, at::kFloat, m * VOCAB, 16);
+    if (state) {
+        a.check(*state, at::kInt, 8, 4);
+        TORCH_CHECK(state->dim() == 1 && state->numel() == 8, "expected sample_state int32[8]");
+    }
     head(a.stream, m, a.bf16(raw, m * VOCAB),
-         logits ? logits->data_ptr<float>() : nullptr, ids.data_ptr<int64_t>());
+         logits ? logits->data_ptr<float>() : nullptr, ids.data_ptr<int64_t>(),
+         state ? state->data_ptr<int>() : nullptr, pos ? a.pos(*pos) : nullptr, prefill);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Scalar version for diagnostic prefill heads and CPU distribution tests.
+int sample_cpu(T logits, T state, uint32_t pos, uint32_t row, bool prefill) {
+    TORCH_CHECK(logits.device().is_cpu() && logits.is_contiguous() && logits.scalar_type() == at::kFloat
+                && logits.numel() > 0 && logits.numel() <= VOCAB, "expected one CPU float row");
+    TORCH_CHECK(state.device().is_cpu() && state.is_contiguous() && state.scalar_type() == at::kInt
+                && state.numel() == 8, "expected CPU int32[8] sample_state");
+    const int* ctrl = state.data_ptr<int>();
+    float inv, p;
+    memcpy(&inv, ctrl, 4);
+    memcpy(&p, ctrl + 1, 4);
+    TORCH_CHECK(std::isfinite(inv) && inv >= 0.f && p > 0.f && p <= 1.f &&
+                ctrl[2] >= 0 && ctrl[2] <= 256, "invalid sampling controls");
+    SampleRng rng{uint32_t(ctrl[3]), uint32_t(ctrl[4]), prefill ? uint32_t(ctrl[5]) : pos,
+                  row, uint32_t(prefill)};
+    SampleRow scores{logits.data_ptr<float>(), int(logits.numel())};
+    int k = std::min(ctrl[2], scores.size);
+    Best limit{-INFINITY, VOCAB};
+    if (!inv || k || p < 1.f) {
+        SampleBlock s{};
+        Best peak = limit;
+        for (int i = 0; i < scores.size; ++i) {
+            float y = scores[i];
+            TORCH_CHECK(std::isfinite(y), "expected finite softcapped logits");
+            ++s.hist[score_bin(y)];
+            peak = better(peak, {y, i});
+        }
+        if (!inv) return peak.idx;
+        if (filter_row(s, scores, peak.score, inv, k, p, rng, limit)) return limit.idx;
+    }
+    Noisy best{{-INFINITY, VOCAB}, 0.f};
+    for (int i = 0; i < scores.size; i += 4) {
+        uint4 c = rng(i / 4);
+        uint32_t words[4] = {c.x, c.y, c.z, c.w};
+        for (int j = 0; j < 4 && i + j < scores.size; ++j) {
+            float y = scores[i+j];
+            if (in_prefix(y, i+j, limit))
+                best = better_noisy(best, {{y, i+j}, gumbel(words[j])}, inv);
+        }
+    }
+    return best.token.idx;
 }
 
 #endif
@@ -2242,6 +2708,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("residual_norm_quant_m_b1", &residual_norm_quant_m_b1, arg("x"), arg("y"), arg("post"),
           arg("pre"), arg("codes"), arg("a_sc"), arg("ag"), arg("capture_out") = py::none());
     m.def("swiglu_quant_m_b1", &swiglu_quant_m_b1, arg("gu"), arg("codes"), arg("a_sc"), arg("ag"));
-    m.def("softcap_argmax_m_b1", &softcap_argmax_m_b1, arg("raw"), arg("logits"), arg("argmax_out"));
+    m.def("softcap_argmax_m_b1", &softcap_argmax_m_b1,
+          arg("raw"), arg("logits"), arg("argmax_out"),
+          arg("sample_state") = py::none(), arg("pos_buf") = py::none(), arg("is_prefill") = false);
+    m.def("_sample_cpu", &sample_cpu, arg("logits"), arg("sample_state"), arg("pos") = 0,
+          arg("row") = 0, arg("is_prefill") = false);
+    m.def("_philox4x32_10", [](uint64_t seed, uint32_t pos, uint32_t row, uint32_t j, uint32_t domain) {
+        uint4 c = SampleRng{uint32_t(seed), uint32_t(seed >> 32), pos, row, domain}(j);
+        return py::make_tuple(c.x, c.y, c.z, c.w);
+    });
 }
 #endif

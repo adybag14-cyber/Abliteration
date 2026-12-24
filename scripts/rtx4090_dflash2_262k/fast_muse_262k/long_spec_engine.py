@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from collections import deque
 from itertools import islice
+import math
 from operator import index
+import secrets
+import struct
 from typing import TYPE_CHECKING, Iterable
 
 import torch
@@ -89,6 +92,10 @@ class MuseGlimmer262KSpecEngine:
         self._kv = tuple(next(glob if layer.is_global else swa) for layer in self.layers)
         self.kv_bytes = _tensor_bytes((*self.ring, *self.packed))
         self.pos_buf = alloc(1, dtype=torch.int32).zero_()
+        # Request controls live outside the reusable scratch arena. Captures
+        # retain this pointer even when the caller changes the distribution.
+        self._sample_state = torch.zeros(8, dtype=torch.int32, device=self.device)
+        self.set_sampling(seed=0)
         self._tokens = alloc(size, dtype=torch.int64).zero_()
         self._mask = alloc(size, dtype=torch.int32)
         self._self_bits = alloc(size, dtype=torch.int32)
@@ -117,6 +124,33 @@ class MuseGlimmer262KSpecEngine:
         expected = storage(n, size, num_taps=len(self.taps), bf16_window=bf16_window)
         if self.scratch_bytes != expected["scratch_bytes"] or self.kv_bytes != expected["kv_bytes"]:
             raise RuntimeError("Inconsistent KV or scratch accounting")
+
+    @torch.inference_mode()
+    def set_sampling(self, temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+                     seed: int | None = None) -> int:
+        """Set the request distribution on the verifier stream and return its uint64 seed.
+
+        Call before prefill or between replays. Replaying the same position and
+        row with the same seed intentionally reuses the same Philox counter.
+        """
+        temperature, top_p = float(temperature), float(top_p)
+        if not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError("temperature must be finite and >= 0")
+        if not math.isfinite(top_p) or not 0.0 < top_p <= 1.0:
+            raise ValueError("top_p must be finite and in (0, 1]")
+        if type(top_k) is not int or not 0 <= top_k <= 256:
+            raise ValueError("top_k must be an integer in 0..256")
+        seed = secrets.randbits(64) if seed is None else int(seed) & ((1 << 64) - 1)
+        # Keep every positive temperature stochastic, including values whose
+        # reciprocal would overflow FP32 or round to the greedy sentinel.
+        inv = 0.0 if temperature == 0.0 else min(torch.finfo(torch.float32).max,
+                                                max(2.0**-149, 1.0 / temperature))
+        # Signed int32 storage must preserve both high bits of the seed.
+        packed = struct.pack("<ffIQIII", inv, max(2.0**-149, top_p), top_k, seed, 0, 0, 0)
+        state = torch.tensor(struct.unpack("<8i", packed), dtype=torch.int32, device="cpu")
+        self._sample_state.copy_(state, non_blocking=True)
+        self.temperature, self.top_p, self.top_k, self.seed = temperature, top_p, top_k, seed
+        return seed
 
     @property
     def position(self):
@@ -201,7 +235,7 @@ class MuseGlimmer262KSpecEngine:
             cuda.residual_norm_quant_m_b1(x, y, layer.post_feedforward_layernorm, pre, *d_act, tap)
         linear(d_act, e.lm_head, self._raw[:m])
         cuda.softcap_argmax_m_b1(self._raw[:m], self._logits[:m] if self.save_logits else None,
-                                 self._ids[:m])
+                                 self._ids[:m], self._sample_state, self.pos_buf, False)
 
     def _refresh_imma_graphs(self):
         # Captured launches bake in the C++ dispatch. Leave DP4A graphs alone.
@@ -403,16 +437,23 @@ class MuseGlimmer262KSpecEngine:
             raw = e.lm_head.forward(h).reshape(1, -1)
             if self.save_logits:
                 self.logits_buf = self._logits[:1]
+            if self.temperature > 0.0:
+                self._sample_state[5].fill_(start_pos + total)
             # The extension bakes in the checkpoint's multiplier and softcap.
             if (raw.is_cuda and raw.dtype == torch.bfloat16
                     and e.output_multiplier == 0.19611613513818404 and e.softcap == 20.0):
                 cuda.softcap_argmax_m_b1(raw, self.logits_buf if self.save_logits else None,
-                                         self._ids[:1])
+                                         self._ids[:1], self._sample_state, None, True)
             else:
                 logits = torch.tanh(raw.float() * (e.output_multiplier / e.softcap)) * e.softcap
                 if self.save_logits:
                     self.logits_buf[0].copy_(logits.view(-1))
-                self._ids[0].copy_(logits.argmax())
+                if self.temperature == 0.0:
+                    self._ids[0].copy_(logits.argmax())
+                else:
+                    # Diagnostic heads with a different multiplier/dtype and CPU mocks.
+                    self._ids[0].fill_(cuda._sample_cpu(logits.contiguous().cpu(),
+                                                       self._sample_state.cpu(), is_prefill=True))
             self.pos_buf.fill_(start_pos + total)
             self._position = start_pos + total
             return int(self._ids[0].item()), tail, tail_start

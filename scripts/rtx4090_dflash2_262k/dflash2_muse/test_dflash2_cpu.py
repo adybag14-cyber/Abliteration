@@ -17,7 +17,7 @@ import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 HERE = Path(__file__).resolve().parent
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -369,7 +369,9 @@ class Offline(unittest.TestCase):
         self.assertFalse(torch.cuda.is_initialized())
 
     def test_binary(self):
-        import dflash2_cuda as standalone
+        # Module-based unittest runs start at the workspace root, unlike direct script runs.
+        with patch.object(sys, "path", [str(HERE), *sys.path]):
+            import dflash2_cuda as standalone
         self.assertEqual(standalone.STOP_WORDS, 3 + (V + 31) // 32)
         self.assertEqual(standalone._SuffixIndex([0] * 5).match(1), [0])
         self.assertEqual(Path(standalone.__file__).resolve(), Path(df.cuda.__file__).resolve())
@@ -1607,6 +1609,50 @@ class Offline(unittest.TestCase):
         self.assertTrue(torch.equal(b.taps[:20], taps[path]))
         _match_packet(b, b.tokens + 1, taps, 32, max_emit=16)
         self.assertEqual(int(b.count), 16)
+
+    def test_generate_sampling_before_prefill_and_greedy_reset(self):
+        dec = _cpu_decoder(16)
+        spec = dec.spec_engine
+        events = Mock()
+        spec.max_seq_len = 128
+        spec.set_sampling = events.set_sampling
+        spec.prefill_with_taps = events.prefill
+        events.prefill.return_value = (42, None, 0)
+        dec.draft_engine.inject_prefill_taps = Mock()
+        greedy = dict(temperature=0.0, top_p=1.0, top_k=0, seed=None)
+        sampled = dict(temperature=1.0, top_p=0.875, top_k=256, seed=2**64 - 1)
+        with patch.object(df.torch, "cuda") as backend:
+            backend.max_memory_allocated.return_value = backend.memory_allocated.return_value = 0
+            for options, expected in ((sampled, sampled), ({}, greedy)):
+                events.reset_mock()
+                ids, stats = dec.generate([3, 4], 1, (), 16, **options)
+                self.assertEqual(ids, [42])
+                self.assertEqual(events.mock_calls, [
+                    call.set_sampling(**expected), call.prefill([3, 4], tail_len=W, chunk_size=16)])
+                for key in ("temperature", "top_p", "top_k"):
+                    self.assertEqual(stats[key], expected[key])
+            events.reset_mock()
+            ids, stats = dec.generate([3], 0, **sampled)
+            self.assertEqual((ids, events.mock_calls), ([], []))
+            self.assertEqual((stats["temperature"], stats["top_p"], stats["top_k"]), (1., .875, 256))
+            del spec.set_sampling
+            self.assertEqual(dec.generate([3], 1)[0], [42])
+        with self.assertRaisesRegex(NotImplementedError, "set_sampling"):
+            dec.generate([3], 1, temperature=1.0)
+
+    def test_generate_rejects_invalid_sampling_before_capture(self):
+        dec = _cpu_decoder(16)
+        dec.spec_engine.set_sampling = Mock()
+        invalid = dict(temperature=[-0.01, math.inf, -math.inf, math.nan, 10**400, True, "1", None],
+                       top_p=[0, -0.5, 1.01, math.nan, math.inf, True, "0.9", None],
+                       top_k=[-1, 257, 1.0, True, "2", None],
+                       seed=[False, 1.0, "1"])
+        for key, values in invalid.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    dec.generate([3], **{key: value})
+        dec.spec_engine.capture_graphs.assert_not_called()
+        dec.spec_engine.set_sampling.assert_not_called()
 
     def test_decoder_widths_and_masks(self):
         native = (1, 2, 4, 6, 8, 12, 16, 24, 32)

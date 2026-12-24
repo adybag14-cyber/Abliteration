@@ -8,6 +8,7 @@ import ctypes
 import hashlib
 from itertools import product
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -242,9 +243,16 @@ class Build(unittest.TestCase):
                 if narrow is packed:
                     self.assertEqual(kernel["probability_transposes"], 4)
         self.assertEqual(len(softcap), 2 * len(NATIVE_M))
+        usage = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe",
+                                         "--dump-resource-usage", binary], text=True)
+        shared = {name: int(size) for name, size in re.findall(
+            r"Function (\S+):\s+REG:\d+ STACK:\d+ SHARED:(\d+)", usage)}
         for variant in softcap:
             self.assertEqual(variant["id_stores"], 1)
             self.assertEqual(bool(variant["logits_stores"]), variant["save_logits"])
+            self.assertLessEqual(shared[variant["name"]], 24 * 1024)
+        STATS["softcap_max_shared_bytes"] = max(shared[v["name"]] for v in softcap)
+        STATS["softcap_max_registers"] = max(v["registers"] for v in softcap)
         self.assertEqual((cuda.SPLITS, cuda.PART, cuda.STRIDE, cuda.STAGE), (128, 132, 2080, 32))
         STATS["binary_sha256"] = sha(binary)
         STATS["kernel_count"] = report["kernels"]
@@ -317,9 +325,15 @@ class Build(unittest.TestCase):
             (cuda.kv_commit_262k_gpu_b1, ([x, x], [x] * 4, x, x, x, True)),
             (cuda.gather_262k_b1, ([x, x], 0, 1, x, x)),
             (cuda.softcap_argmax_m_b1, (x, None, x)),
+            (cuda.softcap_argmax_m_b1, (x, None, x, torch.zeros(8, dtype=torch.int32),
+                                        torch.zeros(1, dtype=torch.int32), False)),
+            (cuda.softcap_argmax_m_b1, (x, x, x, torch.zeros(8, dtype=torch.int32), None, True)),
         ):
             with self.subTest(fn=fn.__name__), self.assertRaisesRegex(RuntimeError, "CUDA tensor"):
                 fn(*args)
+        with self.assertRaisesRegex(RuntimeError, "CUDA tensor"):
+            cuda.softcap_argmax_m_b1(raw=x, logits=None, argmax_out=x, sample_state=None,
+                                     pos_buf=None, is_prefill=True)
         self.assertFalse(torch.cuda.is_initialized())
 
     def test_triton_sm89_offline(self):
@@ -1250,6 +1264,8 @@ def controller(p=2047, taps=TAPS, save_logits=True):
     spec.max_seq_len, spec.supported_m = 2200, SUPPORTED_M
     spec._position, spec._pending, spec._pending_masks = p, 0, None
     spec.pos_buf = torch.tensor([p], dtype=torch.int32)
+    spec._sample_state = torch.zeros(8, dtype=torch.int32)
+    spec.set_sampling(seed=0)
     spec._position_dirty = False
     spec._tokens = torch.zeros(STAGE, dtype=torch.int64)
     spec._mask = torch.zeros(STAGE, dtype=torch.int32)
@@ -1270,6 +1286,209 @@ def controller(p=2047, taps=TAPS, save_logits=True):
     spec._down_warps = cuda.get_imma_down_warps()
     spec._imma_config = cuda.get_imma_v6_config()
     return spec
+
+
+def reference_prefix(scores, temperature, p, k):
+    """Independent full sort and double softmax, including stable ties."""
+    order = torch.argsort(scores, descending=True, stable=True)
+    if k:
+        order = order[:k]
+    prob = torch.softmax(scores[order].double() / temperature, 0)
+    if p < 1.:
+        length = int(torch.searchsorted(prob.cumsum(0), torch.tensor(p, dtype=torch.double))) + 1
+        order, prob = order[:length], prob[:length]
+    return order, prob / prob.sum()
+
+
+class Sampling(unittest.TestCase):
+    def test_gumbel_endpoints(self):
+        # Probe both sides of the transition to complementary midpoints,
+        # including the largest words that convert to float(2**32).
+        src = (HERE / "muse_262k_cuda.cu").read_text()
+        begin = src.index("__device__ __forceinline__ float gumbel(")
+        body = src[begin:src.index("struct Noisy", begin)].replace("__device__ __forceinline__", "")
+        with host_dll('#include <cmath>\n#include <cstdint>\nextern "C" __declspec(dllexport) ' + body) as lib:
+            lib.gumbel.argtypes, lib.gumbel.restype = [ctypes.c_uint32], ctypes.c_float
+            for r in (0, 1, 0x7fffffff, 0xffefffff, 0xfff00000, 0xffffff80, 0xfffffffe, 0xffffffff):
+                result = lib.gumbel(r)
+                self.assertTrue(math.isfinite(result))
+                self.assertAlmostEqual(result, -math.log(-math.log((r + .5) / 2**32)), delta=3e-6)
+
+    def test_controls_and_replay(self):
+        spec = controller()
+        state = spec._sample_state
+        address = state.data_ptr()
+        self.assertEqual(state.tolist(), [0, 0x3f800000, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(state.untyped_storage().nbytes(), 32)
+        graph = spec._graph(7)
+        seed = 0xFEDCBA9887654321
+        self.assertEqual(spec.set_sampling(.5, .75, 256, (1 << 70) + seed), seed)
+        self.assertEqual((spec.temperature, spec.top_p, spec.top_k, spec.seed), (.5, .75, 256, seed))
+        self.assertEqual(state.view(torch.uint32).tolist(),
+                         [0x40000000, 0x3f400000, 256, 0x87654321, 0xfedcba98, 0, 0, 0])
+        before = state.clone()
+        for key, values in (("temperature", [-1., -math.inf, math.nan, math.inf]),
+                            ("top_p", [0., -.01, 1.01, math.nan, math.inf, -math.inf]),
+                            ("top_k", [-1, 257, 1.0, True, "4"])):
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    spec.set_sampling(**{key: value})
+                self.assertTrue(torch.equal(state, before))
+                self.assertEqual(spec.seed, seed)
+        self.assertEqual(spec.set_sampling(seed=-1), 2**64 - 1)
+        self.assertEqual(state.tolist(), [0, 0x3f800000, 0, -1, -1, 0, 0, 0])
+        with patch.object(engine.secrets, "randbits", return_value=seed) as bits:
+            self.assertEqual(spec.set_sampling(1.), seed)
+            bits.assert_called_once_with(64)
+        for temp in (5e-324, 1e-50, 1e200):
+            spec.set_sampling(temp, 1e-100, seed=0)
+            inv, p = state[:2].view(torch.float32).tolist()
+            self.assertTrue(0. < inv < math.inf and 0. < p <= 1.)
+        self.assertIs(spec._sample_state, state)
+        self.assertEqual(spec._sample_state.data_ptr(), address)
+        self.assertIs(spec._graph(7), graph)
+        self.assertFalse(torch.cuda.is_initialized())
+
+    def test_philox_counters_and_gumbel(self):
+        # Random123 Philox4x32-10 known-answer vectors.
+        philox = cuda._philox4x32_10
+        self.assertEqual(philox(0, 0, 0, 0, 0), (0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8))
+        self.assertEqual(philox(2**64-1, *([2**32-1]*4)),
+                         (0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd))
+        self.assertEqual(philox(0x299f31d0a4093822, 0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344),
+                         (0xd16cfe09, 0x94fdcceb, 0x5001e420, 0x24126ea1))
+        spec = controller()
+        scores = torch.tensor([1.5, 0., .25, -1., .75, -.25, .75, -.5, -.75])
+        for seed, pos, row, pre in product((0, 1, 1 << 63), (0, 17, 524288), (0, 1, 31), (0, 1)):
+            spec.set_sampling(1., seed=seed)
+            spec._sample_state[5] = pos
+            words = [w for j in range(3) for w in philox(seed, pos, row, j, pre)]
+            race = [y - math.log(-math.log((w + .5) / 2**32)) for y, w in zip(scores.tolist(), words)]
+            args = (scores, spec._sample_state, 42 if pre else pos, row, bool(pre))
+            actual = cuda._sample_cpu(*args)
+            self.assertEqual(actual, race.index(max(race)))
+            self.assertEqual(cuda._sample_cpu(*args), actual)
+
+    def test_distributions(self):
+        # Deterministic sample sequence. For <= 8 degrees of freedom, 35
+        # exceeds the 99.99th percentile. Also check excluded IDs exactly.
+        scores = torch.tensor([.1, -.6, 1., .45, -.9, .2, .2, -1.2, .75])
+        spec = controller()
+        stats = {}
+        draws = 32768
+        for name, temp, p, k in (("temp1", 1., 1., 0), ("temp0.5", .5, 1., 0),
+                                 ("top_k", 1.5, 1., 4), ("top_p", 1., .80, 0),
+                                 ("combined", 1., .70, 5)):
+            with self.subTest(case=name):
+                spec.set_sampling(temp, p, k, 0xABCD12345678EF00)
+                order, prob = reference_prefix(scores, temp, p, k)
+                actual = torch.bincount(torch.tensor([
+                    cuda._sample_cpu(scores, spec._sample_state, pos, 7) for pos in range(draws)
+                ]), minlength=len(scores))
+                self.assertEqual(int(actual[order].sum()), draws)
+                expected = draws * prob
+                self.assertGreater(float(expected.min()), 5.)
+                chi2 = float(((actual[order] - expected).square() / expected).sum())
+                self.assertLess(chi2, 35.)
+                stats[name] = dict(draws=draws, df=len(order)-1, chi2=chi2, retained=order.tolist())
+        STATS["sampling_chi_square"] = stats
+
+    def test_tree_joint_distribution(self):
+        # The draft is fixed before the first draw. Tokens 0 and 2 have
+        # children in this tree. A miss consumes the root and starts a new
+        # cycle at the next position, where the sampled token becomes root.
+        spec = controller()
+        spec.set_sampling(1., seed=0xA117EEDDCCEEC0DE)
+        root = torch.tensor([.5, -.25, .125])
+        successors = torch.tensor([[.1, -.4, .6], [-.5, .25, .2], [.5, .1, -.4]])
+        rows = tuple(successors.unbind())
+        draws = 32768
+        counts = [0] * 9
+        for pos in range(0, 2 * draws, 2):
+            first = cuda._sample_cpu(root, spec._sample_state, pos, 0)
+            row = (1, 0, 2)[first]
+            second = cuda._sample_cpu(rows[first], spec._sample_state, pos + int(row == 0), row)
+            counts[3 * first + second] += 1
+        joint = root.double().softmax(0)[:, None] * successors.double().softmax(1)
+        expected = joint.flatten() * draws
+        chi2 = float(((torch.tensor(counts) - expected).square() / expected).sum())
+        self.assertLess(chi2, 35.)
+        STATS["sampling_tree_joint"] = dict(draws=draws, df=8, chi2=chi2, counts=counts)
+
+    def test_crowded_bins_and_ties(self):
+        spec = controller()
+        seed = 0xFFFFFFFF00000007
+        # All of these scores share bin 1023. Highest scores occur after
+        # slot 512. Ties cross multiple groups of 128 vocabulary indices.
+        same_bin = torch.cat((torch.full((701,), -.002), torch.full((383,), .003),
+                              torch.full((91,), .006), torch.tensor([-.0, .0])))
+        for scores, p, k in ((same_bin, 1., 256), (same_bin, .68, 150),
+                             (torch.zeros(VOCAB), 1., 256), (torch.full((700,), -19.), .5, 2)):
+            spec.set_sampling(1., p, k, seed)
+            order, prob = reference_prefix(scores, 1., p, k)
+            for pos in range(32):
+                word = cuda._philox4x32_10(seed, pos, 2, 0xffffffff, 0)[0]
+                u = (word + .5) / 2**32
+                i = int(torch.searchsorted(prob.cumsum(0), torch.tensor(u, dtype=torch.double)))
+                self.assertEqual(cuda._sample_cpu(scores, spec._sample_state, pos, 2), int(order[i]))
+        # Large nuclei use restricted Gumbel-Max. Check the winner against
+        # the full-sort oracle, including partial admission of boundary ties.
+        for scores, p in ((same_bin, .25), (same_bin, .87), (torch.zeros(1024), .5),
+                          (torch.linspace(-3., 3., 2048), .91)):
+            spec.set_sampling(1., p, 0, seed)
+            order, _ = reference_prefix(scores, 1., p, 0)
+            for pos in range(16):
+                words = [w for j in range((len(scores)+3)//4)
+                         for w in cuda._philox4x32_10(seed, pos, 7, j, 0)]
+                noise = -torch.log(-torch.log((torch.tensor(words, dtype=torch.double) + .5) / 2**32))
+                expected = order[(scores[order] + noise[order]).argmax()]
+                self.assertEqual(cuda._sample_cpu(scores, spec._sample_state, pos, 7), int(expected))
+        # At extreme inverse temperature, equal maxima must still sample.
+        scores = torch.tensor([-20., -11., -11., -19.])
+        for p, k in ((1., 0), (.75, 0), (1., 3)):
+            spec.set_sampling(1e-40, p, k, seed)
+            self.assertEqual({cuda._sample_cpu(scores, spec._sample_state, i) for i in range(64)}, {1, 2})
+        spec.set_sampling(0., .1, 1, seed)
+        self.assertEqual(cuda._sample_cpu(scores, spec._sample_state), 1)
+
+    def test_prefill_sampling(self):
+        spec = controller()
+        raw = torch.linspace(-1., 1., 20).view(1, 1, -1)
+        logits = torch.tanh(raw.reshape(-1) * .05) * 20.
+        spec._kv = ()
+        spec.engine = SimpleNamespace(norm_weight=None, output_multiplier=1., softcap=20.,
+                                      lm_head=SimpleNamespace(forward=lambda _: raw))
+        with patch("torch.cuda.device", return_value=nullcontext()), \
+                patch.object(engine, "run_chunk", return_value=torch.ones(1, 1, DIM)):
+            for temp, p, k in ((0., .5, 4), (1., 1., 0), (.7, .9, 7)):
+                spec.set_sampling(temp, p, k, 19)
+                full = spec.prefill_with_taps(range(13))[0]
+                spec.prefill_with_taps(range(7))
+                self.assertEqual(int(spec._sample_state[5]), 7 if temp else 0)
+                first = spec.prefill_suffix_with_taps(range(7, 13), 7)[0]
+                self.assertEqual(int(spec._sample_state[5]), 13 if temp else 0)
+                self.assertEqual(first, full)
+                self.assertEqual(first, cuda._sample_cpu(logits, spec._sample_state, is_prefill=True))
+                self.assertTrue(torch.equal(spec.logits[0], logits))
+            # Exercise the six-argument prefill call without creating a device.
+            fake = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
+            spec.engine.lm_head.forward = lambda _: SimpleNamespace(reshape=lambda *_: fake)
+            spec.engine.output_multiplier = 0.19611613513818404
+            seen = []
+            def head(x, saved, ids, state, pos, prefill_flag):
+                self.assertIs(x, fake)
+                self.assertIs(saved, spec.logits_buf if spec.save_logits else None)
+                self.assertIs(state, spec._sample_state)
+                self.assertIsNone(pos)
+                self.assertIs(prefill_flag, True)
+                seen.append((int(spec.pos_buf[0]), int(state[5])))
+                ids.fill_(8)
+            with patch.object(cuda, "softcap_argmax_m_b1", side_effect=head):
+                self.assertEqual(spec.prefill_with_taps(range(4))[0], 8)
+                spec.save_logits = False
+                self.assertEqual(spec.prefill_suffix_with_taps([1, 3], 4)[0], 8)
+            self.assertEqual(seen, [(13, 4), (4, 6)])
+        self.assertFalse(torch.cuda.is_initialized())
 
 
 class Controller(unittest.TestCase):
@@ -1724,10 +1943,15 @@ class Controller(unittest.TestCase):
             gate_up_proj=proj, down_proj=proj) for i in range(LAYERS)]
         ref._make_rope = lambda x: (x, x)
         empty = torch.empty
+
+        def meta_storage(shape, device, dtype):
+            return empty(shape, dtype=dtype, device="meta")
+
         for cap, size in ((262144, 16), (262144, 24), (262144, 32), (524288, 32)):
-            with patch.object(torch, "empty", lambda shape, device, dtype:
-                              empty(shape, dtype=dtype, device="meta")):
+            with patch.multiple(torch, empty=meta_storage, zeros=meta_storage):
                 spec = MuseGlimmer262KSpecEngine(ref, cap, supported_m=tuple(range(1, size + 1)))
+            self.assertEqual((spec.temperature, spec.top_p, spec.top_k, spec.seed), (0., 1., 0, 0))
+            self.assertEqual((spec._sample_state.shape, spec._sample_state.dtype), ((8,), torch.int32))
             self.assertEqual(spec.kv_bytes, storage(cap)["kv_bytes"])
             self.assertEqual(spec.scratch_bytes, storage(cap, rows=size)["scratch_bytes"])
             self.assertEqual((spec.bf16_window, spec.q4_cap), (0, cap))
@@ -1740,6 +1964,10 @@ class Controller(unittest.TestCase):
             with patch.object(engine, "cuda") as ext:
                 spec._launch(m)
                 self.assertEqual(ext.softcap_argmax_m_b1.call_args.args[1].shape, (m, VOCAB))
+                state, pos, prefill_flag = ext.softcap_argmax_m_b1.call_args.args[3:]
+                self.assertIs(state, spec._sample_state)
+                self.assertIs(pos, spec.pos_buf)
+                self.assertIs(prefill_flag, False)
                 self.assertEqual(ext.w4a8_dp4a_gemm_m_b1.call_count, 209)
                 self.assertEqual(ext.qkv_cache_262k_m_b1.call_count, 52)
                 self.assertEqual(ext.attention_swa_ring_tree_m_b1.call_count, 39)
@@ -1778,8 +2006,7 @@ class Controller(unittest.TestCase):
         self.assertEqual(times["per_projection_us"]["dn"], 4000/52)
         self.assertEqual(times["per_projection_us"]["lm"], 5000.)
         for taps in (DFLASH2_TAPS, (51, 0, 34, 12), (0,), tuple(range(LAYERS))):
-            with patch.object(torch, "empty", lambda shape, device, dtype:
-                              empty(shape, dtype=dtype, device="meta")):
+            with patch.multiple(torch, empty=meta_storage, zeros=meta_storage):
                 spec = MuseGlimmer262KSpecEngine(ref, cap, taps=taps, save_logits=False)
             self.assertEqual(spec.scratch_bytes, storage(cap, num_taps=len(taps))["scratch_bytes"])
             self.assertEqual(spec._hidden.shape, (STAGE, len(taps), DIM))

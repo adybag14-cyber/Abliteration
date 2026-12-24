@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
 from operator import index
 from pathlib import Path
@@ -736,7 +737,7 @@ class DFlash2Engine:
 
 
 class DFlash2SpeculativeDecoder:
-    """Greedy, single-request decoder. Supply a target or reuse a compatible verifier.
+    """Single-request decoder. Supply a target or reuse a compatible verifier.
 
     Graph preparation is excluded from the timings. The prefill seed is the first
     generated token. Decode throughput and mean emission count subsequent tokens,
@@ -762,7 +763,7 @@ class DFlash2SpeculativeDecoder:
     the transition is a step at gap_hi. None or a nonpositive value disables it.
     The optional long context policy takes effect at the start of a verification cycle.
     A hot vocabulary affects only the draft head. The target always supplies
-    the global greedy predictions used for acceptance and correction.
+    the full-vocabulary predictions used for acceptance and correction.
     """
 
     def __init__(self, target_engine, draft_dir=DRAFT_DIR, *, max_seq_len=262144,
@@ -1140,18 +1141,34 @@ class DFlash2SpeculativeDecoder:
         return out, cycles, reason
 
     @torch.inference_mode()
-    def generate(self, prompt_ids, max_new_tokens=256, eos_ids=(200001,), chunk_size=1024):
-        """Return IDs including the seed and EOS. Acceptance stats precede terminal clipping.
+    def generate(self, prompt_ids, max_new_tokens=256, eos_ids=(200001,), chunk_size=1024,
+                 *, temperature=0.0, top_p=1.0, top_k=0, seed=None):
+        """Return IDs including the prefill token and EOS. The default is greedy.
 
+        Positive temperatures enable sampling in the verifier, including prefill.
+        Acceptance stats precede terminal clipping.
         tip_hits_primary and tip_hits_secondary count staged continuations,
         regardless of how many of their tokens the target subsequently accepts.
         """
         limit, chunk_size = index(max_new_tokens), index(chunk_size)
         if limit < 0 or not 1 <= chunk_size <= 1024:
             raise ValueError("Expected max_new_tokens >= 0 and chunk_size in 1..1024")
+        if type(temperature) not in (int, float) or not 0 <= temperature <= sys.float_info.max:
+            raise ValueError("temperature must be finite and nonnegative")
+        if type(top_p) not in (int, float) or not 0 < top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if type(top_k) is not int or not 0 <= top_k <= 256:
+            raise ValueError("top_k must be an integer in 0..256")
+        if seed is not None and type(seed) is not int:
+            raise ValueError("seed must be an integer or None")
+        temperature, top_p = float(temperature), float(top_p)
+        set_sampling = getattr(self.spec_engine, "set_sampling", None)
+        if temperature > 0 and set_sampling is None:
+            raise NotImplementedError("Stochastic decoding requires a verifier with set_sampling")
+        stats = dict(temperature=temperature, top_p=top_p, top_k=top_k)
         eos = frozenset(map(index, eos_ids))
         if limit == 0:
-            return [], dict(prefill_ms=0., decode_ms=0., tok_per_s=0., mean_emitted=0., cycles=0,
+            return [], dict(**stats, prefill_ms=0., decode_ms=0., tok_per_s=0., mean_emitted=0., cycles=0,
                             peak_vram_gib=torch.cuda.memory_allocated(self.device) / GIB,
                             generated_tokens=0, decode_tokens=0, finish_reason="length",
                             over16_cycles=0, max_accepted=0, tip_hits_primary=0, tip_hits_secondary=0,
@@ -1164,6 +1181,9 @@ class DFlash2SpeculativeDecoder:
             before = time.perf_counter()
             matcher = (FastSuffixMatcher(prompt_ids, self.max_graft)
                        if self.max_graft or self._host_tip else None)
+            # Reset greedy calls too, since the captured verifier is shared across requests.
+            if set_sampling is not None:
+                set_sampling(temperature=temperature, top_p=top_p, top_k=top_k, seed=seed)
             first, tail, start = self.spec_engine.prefill_with_taps(
                 prompt_ids, tail_len=WINDOW, chunk_size=chunk_size)
             self.draft_engine.inject_prefill_taps(tail, start)
@@ -1177,7 +1197,6 @@ class DFlash2SpeculativeDecoder:
             del tail
             stream.synchronize()
             middle = time.perf_counter()
-            stats = {}
             out, cycles, reason = self._decode(first, limit, eos, matcher, stats)
             stream.synchronize()
             after = time.perf_counter()

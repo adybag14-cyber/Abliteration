@@ -1,0 +1,119 @@
+{
+  "phase_a_statistical": {
+    "chi2_temp1": 7.781,
+    "chi2_temp1_topp95_topk4": 1.14,
+    "kernel_latency_us": {
+      "greedy_m32": 25.02,
+      "temp1_gumbel_m32": 73.99,
+      "temp1_topp95_topk64_m32": 367.92
+    }
+  },
+  "phase_b_live_megagraph": {
+    "reproducible_seed_exact": true,
+    "stochastic_diversity_verified": true,
+    "modes": {
+      "greedy_t0": {
+        "weighted_tok_s": 211.6,
+        "mean_tok_s": 210.5,
+        "tasks": [
+          {
+            "prompt": "coding_lru",
+            "decode_tokens": 511,
+            "tok_per_s": 220.6,
+            "mean_emitted": 5.44,
+            "max_accepted": 16
+          },
+          {
+            "prompt": "coding_dijkstra",
+            "decode_tokens": 511,
+            "tok_per_s": 217.4,
+            "mean_emitted": 5.44,
+            "max_accepted": 17
+          },
+          {
+            "prompt": "prose_words",
+            "decode_tokens": 359,
+            "tok_per_s": 182.3,
+            "mean_emitted": 4.72,
+            "max_accepted": 22
+          },
+          {
+            "prompt": "reasoning_math",
+            "decode_tokens": 511,
+            "tok_per_s": 221.8,
+            "mean_emitted": 5.44,
+            "max_accepted": 16
+          }
+        ]
+      },
+      "temp1_full": {
+        "weighted_tok_s": 212.6,
+        "mean_tok_s": 211.1,
+        "tasks": [
+          {
+            "prompt": "coding_lru",
+            "decode_tokens": 511,
+            "tok_per_s": 239.5,
+            "mean_emitted": 5.62,
+            "max_accepted": 16
+          },
+          {
+            "prompt": "coding_dijkstra",
+            "decode_tokens": 511,
+            "tok_per_s": 233.8,
+            "mean_emitted": 5.49,
+            "max_accepted": 16
+          },
+          {
+            "prompt": "prose_words",
+            "decode_tokens": 236,
+            "tok_per_s": 182.2,
+            "mean_emitted": 4.63,
+            "max_accepted": 23
+          },
+          {
+            "prompt": "reasoning_math",
+            "decode_tokens": 511,
+            "tok_per_s": 188.8,
+            "mean_emitted": 4.65,
+            "max_accepted": 16
+          }
+        ]
+      },
+      "temp1_meta_kp": {
+        "weighted_tok_s": 201.4,
+        "mean_tok_s": 199.6,
+        "tasks": [
+          {
+            "prompt": "coding_lru",
+            "decode_tokens": 315,
+            "tok_per_s": 178.1,
+            "mean_emitted": 4.5,
+            "max_accepted": 13
+          },
+          {
+            "prompt": "coding_dijkstra",
+            "decode_tokens": 511,
+            "tok_per_s": 202.0,
+            "mean_emitted": 4.87,
+            "max_accepted": 20
+          },
+          {
+            "prompt": "prose_words",
+            "decode_tokens": 313,
+            "tok_per_s": 195.0,
+            "mean_emitted": 4.35,
+            "max_accepted": 22
+          },
+          {
+            "prompt": "reasoning_math",
+            "decode_tokens": 511,
+            "tok_per_s": 223.3,
+            "mean_emitted": 5.49,
+            "max_accepted": 16
+          }
+        ]
+      }
+    }
+  }
+}
