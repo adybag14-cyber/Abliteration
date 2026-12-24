@@ -3,7 +3,7 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import ctypes
 import hashlib
 from itertools import product
@@ -39,6 +39,7 @@ if __name__ == "__main__":
 
 import torch
 import torch.nn.functional as F
+import muse_w4a8_engine as w4
 from fast_muse_262k import build_ext, long_spec_engine as engine, prefill
 from fast_muse_262k import verify_and_bench_262k as runner
 from fast_muse_262k.layout import (
@@ -76,6 +77,7 @@ def triton_text(cubin, name):
 
 def run_interpreter():
     """Execute the actual Triton indexing, masks, Q4 decode and reductions on CPU."""
+    import numpy as np
     from triton import language as tl
     from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
 
@@ -86,6 +88,8 @@ def run_interpreter():
     create_trunc = InterpreterBuilder.create_fp_trunc
 
     def bf16_dot(builder, a, b, d, precision, imprecise):
+        if a.dtype != tl.bfloat16:
+            return create_dot(builder, a, b, d, precision, imprecise)
         assert a.dtype == b.dtype == tl.bfloat16 and d.dtype == tl.float32
         return create_dot(builder, builder.cast_impl(a, tl.float32), builder.cast_impl(b, tl.float32),
                           d, precision, imprecise)
@@ -96,13 +100,32 @@ def run_interpreter():
             return TensorHandle(bits, tl.bfloat16)
         return create_trunc(builder, src, ty)
 
+    # The interpreter has neither libdevice nor inline PTX. Supply only the
+    # missing round-to-nearest-even, centered nibbles and DP4A operations.
+    def rint(v):
+        return tl.tensor(TensorHandle(np.rint(v.handle.data), tl.float32), v.type)
+
+    def centered_nibbles(packed):
+        return ((packed << 4) ^ 128).to(tl.int8), ((packed & 240) ^ 128).to(tl.int8)
+
+    def dp4a(a, b, c):
+        for shift in range(0, 32, 8):
+            c += ((a >> shift) & 255) * (b >> shift).to(tl.int8).to(tl.int32)
+        return c
+
     with patch.object(InterpreterBuilder, "create_dot", bf16_dot), \
-            patch.object(InterpreterBuilder, "create_fp_trunc", bf16_trunc):
+            patch.object(InterpreterBuilder, "create_fp_trunc", bf16_trunc), \
+            patch.object(tl.extra.cuda.libdevice, "rint", rint), \
+            patch.object(w4, "_centered_nibbles", centered_nibbles), \
+            patch.object(w4, "_dp4a_u8_s8", dp4a):
         check_fused_epilogues()
+        check_fused_quantization()
+        check_batched_singleton()
         check_streaming_attention()
         for start, cut in ((0, 0), (0, 1), (499, 500), (1023, 1024), (2047, 2048), (4096, 4099)):
             check_nonuniform_suffix(start, cut)
         check_suffix_prefill(4, (0, 1, 3), window=0)
+        check_suffix_prefill(4, (0, 1, 3), window=0, quantized=True)
         assert not torch.cuda.is_initialized()
 
 
@@ -169,6 +192,82 @@ def check_fused_epilogues():
     check("sigmoid_gate", prefill._sigmoid_gate(raw, y), gated)
     print("Triton interpreter max BF16 ULP", ulps, flush=True)
     assert not torch.cuda.is_initialized()
+
+
+def check_fused_quantization():
+    """Compare every output byte with the standalone BF16 + W4A8 path."""
+    gen = torch.Generator().manual_seed(4802)
+    gains = torch.tensor([0., 1e-7, 1e-4, .01, 1., 8.]).view(1, -1, 1)
+    n = gains.size(1)
+    scratch = prefill._quant_scratch(n, "cpu")
+    assert len({tuple(t.data_ptr() for t in triple) for triple in scratch.values()}) == 1
+
+    def rows(k):
+        return (torch.randn(1, n, k, generator=gen) * gains).bfloat16()
+
+    def check(name, got, h):
+        assert got is scratch[h.size(-1)]
+        ref = w4.quantize_int8_act(h)
+        for field, a, b in zip(("codes", "scale", "sums"), got, ref, strict=True):
+            assert a.is_contiguous() and (a.shape, a.dtype) == (b.shape, b.dtype)
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (name, field)
+        # Independent oracle. Match the checkpoint's FP32 reciprocal multiply
+        # even when division at a half-integer would round differently.
+        v = h.view(n, -1).float()
+        scale = (v.abs().amax(1) / 127).clamp_min(2.**-24).half()
+        q = (v * scale.float().reciprocal()[:, None]).round().clamp(-127, 127).to(torch.int8)
+        assert torch.equal(got[0], q) and torch.equal(got[1], scale), name
+        assert torch.equal(got[2], q.view(n, -1, 256).sum(-1, dtype=torch.int32)), name
+
+    x, y = rows(DIM), rows(DIM)
+    post, pre = torch.randn(2, DIM, generator=gen)
+    check("input_norm", prefill._input_norm(x, pre, scratch[DIM]), prefill._input_norm(x, pre))
+    x[..., ::4] = -rms_norm_fp32(y, post, 1e-8)[..., ::4]
+    expected, h = prefill._residual_norm(x.clone(), y, post, pre, torch.empty_like(x))
+    residual, quant = prefill._residual_norm(x, y, post, pre, scratch[DIM], scratch[DIM])
+    assert residual is x and torch.equal(residual.view(torch.uint8), expected.view(torch.uint8))
+    check("residual_pre", quant, h)
+
+    raw, y = rows(8704), rows(4096).view(n, 32, 128)
+    raw[0, 2, 4608:] = 0
+    y[2, 0, :8] = torch.tensor([254, 1, 3, 5, -1, -3, -5, -254])
+    check("sigmoid_gate", prefill._sigmoid_gate(raw, y, scratch[4096]), prefill._sigmoid_gate(raw, y))
+    assert scratch[4096][0][2, :8].tolist() == [127, 0, 2, 2, 0, -2, -2, -127]
+    for width in (FFN, 20480):
+        gu = rows(2 * width)
+        gu[0, -1, width-1], gu[0, -1, -1] = 64., -64.  # maximum in the last valid group
+        check(f"swiglu_{width}", prefill._swiglu(gu, scratch[width]), prefill._swiglu(gu))
+    print("Bit-identical fused INT8 codes, FP16 scales and INT32 sums for both norms, gate and both FFNs",
+          flush=True)
+
+
+def check_batched_singleton():
+    gen = torch.Generator().manual_seed(4837)
+    for k in (4096, DIM, FFN, 20480):
+        n = 67  # Exercise both the row and the output-column masks.
+        packed = torch.randint(256, (n, k // 2), generator=gen, dtype=torch.uint8)
+        scale = torch.rand(n, k // 256, generator=gen).half()
+        offset = (torch.randn(n, k // 256, generator=gen) - 8).half()
+        proj = w4.Q4W4A8Linear(packed, scale, offset)
+        x = torch.randn(1, 1, k, generator=gen).bfloat16()
+        quant = w4.quantize_int8_act(x)
+        got = prefill._project(proj, quant)
+        want = proj.forward(x.expand(-1, 2, -1))[:, :1]
+        assert got.shape == (1, 1, n) and got.isfinite().all() and got.count_nonzero()
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), k
+        if k == 4096:
+            # The default singleton must still execute the decode GEMV.
+            codes, sc, ag = quant
+            words = packed.view(n, -1, 128)
+            weights = torch.cat((words & 15, words >> 4), -1).int()
+            dot = (weights * codes.view(1, -1, 256).int()).sum(-1)
+            acc = torch.zeros(n)
+            for g in range(k // 256):
+                acc += (dot[:, g] + offset[:, g].float() * ag[0, g]) * scale[:, g].float()
+            expected = (acc * sc.float()).bfloat16()
+            assert torch.equal(proj.forward(x)[0, 0], expected)
+            assert torch.equal(proj.forward_quantized(*quant)[0], expected)
+    print("Forced batched M=1 matches expand(2)[:1] byte-for-byte for all four K widths", flush=True)
 
 
 def check_streaming_attention():
@@ -420,7 +519,7 @@ class Build(unittest.TestCase):
                                      pos_buf=None, is_prefill=True)
         self.assertFalse(torch.cuda.is_initialized())
 
-    def _compile_sm89(self, tmp, fn, sig, const, options, *, dots=0):
+    def _compile_sm89(self, tmp, fn, sig, const, options, *, dots=0, aligned=()):
         import triton
         from triton.backends.compiler import GPUTarget
         from triton.compiler import ASTSource
@@ -429,9 +528,13 @@ class Build(unittest.TestCase):
         sig = sig + ["constexpr"]*len(const)
         src = ASTSource(fn, signature=dict(zip(fn.arg_names, sig, strict=True)),
                         constexprs=const, attrs={(i,): [["tt.divisibility", 16]]
-                                                for i, ty in enumerate(sig) if ty.startswith("*")})
+                                                for i, ty in enumerate(sig) if ty.startswith("*") or i in aligned})
         kernel = triton.compile(src, target=GPUTarget("cuda", 89, 32), options=options)
         self.assertLess(kernel.metadata.shared, 99 * 1024)
+        if fn in (prefill._rms_norm_quant_bf16_kernel, prefill._residual_add_rms_norm_quant_bf16_kernel):
+            # A wider INT8 store must not regroup the BF16 norm reductions.
+            self.assertIn("sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [16]", kernel.asm["ttgir"])
+            self.assertNotIn("sizePerThread = [16]", kernel.asm["ttgir"])
         if dots:
             ops = [line for line in kernel.asm["ttir"].splitlines() if "tt.dot " in line]
             self.assertEqual(len(ops), dots)
@@ -448,7 +551,9 @@ class Build(unittest.TestCase):
         sass = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe", "--dump-sass",
                                         path.with_suffix(".cubin")], text=True)
         build_ext.check_local_memory(sass, [kernel.name])
-        self.assertNotIn(".TF32", sass)
+        w4_gemm = fn is w4._q4_zpf16_a8_prefill_kernel
+        if not w4_gemm:
+            self.assertNotIn(".TF32", sass)
         native = path.with_name("triton.cubin")
         native.write_bytes(kernel.asm["cubin"])
         usage = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe",
@@ -462,9 +567,16 @@ class Build(unittest.TestCase):
             self.assertIn("HMMA.16816.F32.BF16", native_sass)
         if fn is prefill._qkv_norm_rope_bf16_kernel and not const["IS_GLOBAL"]:
             self.assertNotIn("FFMA", native_sass)  # preserve the two rounded RoPE products
-        self.assertNotRegex(native_sass, r"\b(?:LDL|STL|TF32)\b")
+        self.assertNotRegex(native_sass, r"\b(?:LDL|STL)\b")
+        if w4_gemm:
+            # W4A8 uses TF32x3 for zero-point correction and INT8 for the weights.
+            self.assertIn(".TF32", native_sass)
+            self.assertIn("IMMA.", native_sass)
+        else:
+            self.assertNotIn("TF32", native_sass)
         regs = int(re.search(r"Used (\d+) registers", result.stdout)[1])
-        return dict(registers=regs, shared=kernel.metadata.shared,
+        return dict(registers=regs, native_registers=int(re.search(r"REG:(\d+)", usage)[1]),
+                    shared=kernel.metadata.shared,
                     spill_stores=0, spill_loads=0, stack_bytes=0,
                     ldl_count=0, stl_count=0)
 
@@ -514,6 +626,71 @@ class Build(unittest.TestCase):
             stats["sigmoid_gate"] = self._compile_sm89(
                 tmp, prefill._sigmoid_gate_bf16_kernel, [bf, bf, bf], dict(BLOCK=block), act)
         STATS["offline_triton_epilogues"] = stats
+        self.assertFalse(torch.cuda.is_initialized())
+
+    def test_triton_sm89_quantization(self):
+        stats = {}
+        bf, fp = "*bf16", "*fp32"
+        quant = ["*i8", "*fp16", "*i32"]
+        norm = dict(num_warps=prefill.NORM_WARPS)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TRITON_CACHE_DIR=tmp):
+            stats["input_norm"] = self._compile_sm89(
+                tmp, prefill._rms_norm_quant_bf16_kernel, [bf, fp] + quant, dict(stride_x=DIM, D=DIM), norm)
+            stats["residual_pre"] = self._compile_sm89(
+                tmp, prefill._residual_add_rms_norm_quant_bf16_kernel, [bf, bf, fp, fp] + quant, dict(D=DIM), norm)
+            stats["sigmoid_gate"] = self._compile_sm89(
+                tmp, prefill._sigmoid_gate_quant_bf16_kernel, [bf, bf] + quant, {}, dict(num_warps=prefill.GATE_WARPS))
+            for width in (FFN, 20480):
+                row = self._compile_sm89(tmp, prefill._swiglu_quant_bf16_kernel, [bf] + quant,
+                                         dict(WIDTH=width, BLOCK=prefill.SWIGLU_BLOCK),
+                                         dict(num_warps=prefill.SWIGLU_WARPS))
+                self.assertLessEqual(max(row["registers"], row["native_registers"]), 64)
+                stats[f"swiglu_{width}"] = row
+            for k in (4096, DIM, FFN, 20480):
+                stats[f"standalone_{k}"] = self._compile_sm89(
+                    tmp, w4._act_quant_int8_kernel, [bf] + quant,
+                    dict(K=k, GROUP_SIZE=256, BLOCK_K=1024), dict(num_warps=4))
+        STATS["offline_triton_quantization"] = stats
+        self.assertFalse(torch.cuda.is_initialized())
+
+    def test_w4a8_inputs_and_tiles(self):
+        for bounds, expected in (((1, 16), (16, 64, 128, 4, 2)), ((17, 48), (32, 64, 128, 4, 2)),
+                                 ((49, 127), (32, 128, 64, 4, 3)), ((128, 1024), (64, 128, 64, 4, 3))):
+            for m in bounds:
+                self.assertEqual(w4._prefill_tile(m), expected)
+        meta = torch.ones(8, 2, dtype=torch.float16)
+        proj = w4.Q4W4A8Linear(torch.zeros(8, 256, dtype=torch.uint8), meta, meta)
+        q, sc, ag = prefill._quant_scratch(2, "cpu")[4096]
+        q, ag = q[:, :512].contiguous(), ag[:, :2].contiguous()
+        for bad in ((q.float(), sc, ag), (q, sc.float(), ag), (q, sc, ag.short())):
+            with self.assertRaises(TypeError):
+                proj.forward_quantized(*bad)
+        for bad in ((q[:, :-1], sc, ag), (q, sc[:, None], ag), (q, sc, ag[:, :1]),
+                    (q.t().contiguous().t(), sc, ag), (q, sc.to("meta"), ag)):
+            with self.assertRaises(ValueError):
+                proj.forward_quantized(*bad)
+        self.assertIsNone(prefill._chunk_scratch(q))
+        self.assertIsNone(prefill._quant_for({512: (q, sc, ag)}, SimpleNamespace(), 512))
+
+    def test_triton_sm89_w4a8(self):
+        stats = {}
+        ptrs = ["*i8", "*fp16", "*i32", "*u8", "*fp16", "*fp16", "*bf16"]
+        shapes = ((8704, DIM), (DIM, 4096), (2 * FFN, DIM), (DIM, FFN),
+                  (2 * 20480, DIM), (DIM, 20480), (VOCAB, DIM))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TRITON_CACHE_DIR=tmp):
+            # Triton specializes M=1 and aligned M separately from the generic integer.
+            for m in (1, 2, 16, 17, 48, 49, 64, 128, 129):
+                bm, bn, bk, nw, st = w4._prefill_tile(m)
+                kind = "one" if m == 1 else "aligned" if m % 16 == 0 else "generic"
+                for n, k in shapes:
+                    key = f"{bm}x{bn}x{bk}_{kind}_N{n}_K{k}"
+                    sig = ptrs if m == 1 else ptrs + ["i32"]
+                    const = dict(M=1) if m == 1 else {}
+                    const.update(N=n, K=k, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, PIPELINE_STAGES=st)
+                    stats[key] = self._compile_sm89(
+                        tmp, w4._q4_zpf16_a8_prefill_kernel, sig, const,
+                        dict(num_warps=nw, num_stages=st), aligned=(7,) if m % 16 == 0 else ())
+        STATS["offline_triton_w4a8"] = stats
         self.assertFalse(torch.cuda.is_initialized())
 
     def test_triton_interpreter(self):
@@ -2777,12 +2954,12 @@ def cpu_read_global(bank, start, end):
     return tuple(parts)
 
 
-def check_suffix_prefill(n, cuts, window, cold_chunk=1024):
+def check_suffix_prefill(n, cuts, window, cold_chunk=1024, *, quantized=False):
     """Run the public prefill APIs with SWA then Global, substituting projections and native KV I/O."""
     from muse_w4a8_engine import MuseGlimmerLayerW4A8
 
     def qkvg(h):
-        assert h.size(1) > 1  # never select decode GEMV
+        assert quantized or h.size(1) > 1  # legacy singleton must never select decode GEMV
         return torch.cat((h, h[..., :8704-DIM]), -1)
 
     gen = torch.Generator().manual_seed(427)
@@ -2796,6 +2973,37 @@ def check_suffix_prefill(n, cuts, window, cold_chunk=1024):
         layer.o_proj = SimpleNamespace(forward=lambda h: F.pad(h, (0, DIM-4096)))
         layer.gate_up_proj = SimpleNamespace(forward=lambda h: h.repeat(1, 1, 6))
         layer.down_proj = SimpleNamespace(forward=lambda h: h[..., :DIM].contiguous())
+
+    # With interpreter fusion enabled, compare cold BF16 + standalone quant
+    # against the four fused inputs in every replayed layer. The stand-ins
+    # consume dequantized rows so any stale buffer can affect KV and taps.
+    chunks = []
+    scratch = None
+
+    def allocate(x):
+        nonlocal scratch
+        scratch = prefill._quant_scratch(x.size(1), x.device)
+        chunks.append([])
+        return scratch
+
+    def quant_projection(fn):
+        def apply(codes, scale, sums):
+            assert torch.equal(sums, codes.view(codes.size(0), -1, 256).sum(2, dtype=torch.int32))
+            return fn((codes.float() * scale.float()[:, None]).bfloat16()[None])
+
+        def forward_quantized(codes, scale, sums, *, force_batched):
+            width = codes.size(1)
+            assert force_batched and all(a is b for a, b in zip((codes, scale, sums), scratch[width]))
+            chunks[-1].append(width)
+            return apply(codes, scale, sums)[0]
+
+        return SimpleNamespace(forward=lambda h: apply(*w4.quantize_int8_act(h)),
+                               forward_quantized=forward_quantized)
+
+    if quantized:
+        for layer in layers:
+            for attr in ("qkvg_proj", "o_proj", "gate_up_proj", "down_proj"):
+                setattr(layer, attr, quant_projection(getattr(layer, attr).forward))
 
     def write(bank, start, k, v):
         if len(bank) == 6:
@@ -2822,11 +3030,14 @@ def check_suffix_prefill(n, cuts, window, cold_chunk=1024):
     spec._kv = (ring, packed)
     with patch("torch.cuda.device", return_value=nullcontext()), \
             patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
-            patch.object(prefill, "gather", side_effect=read):
+            patch.object(prefill, "gather", side_effect=read), ExitStack() as replay:
         for t in packed:
             t.zero_()
         first, taps, _ = spec.prefill_with_taps(ids, tail_len=n, chunk_size=cold_chunk)
         expected = [t.clone() for t in (*ring, *packed)]
+        if quantized:
+            replay.enter_context(patch.object(prefill, "_chunk_scratch", allocate))
+            replay.enter_context(patch.object(w4, "quantize_int8_act", side_effect=AssertionError("unfused")))
         for p in cuts:
             for t in (*ring, *packed):
                 t.zero_()
@@ -2841,7 +3052,9 @@ def check_suffix_prefill(n, cuts, window, cold_chunk=1024):
             assert torch.equal(tail.view(torch.uint8), taps[p:].view(torch.uint8)), p
             for actual, ref in zip((*ring, *packed), expected, strict=True):
                 assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8)), p
-    print(f"Byte-identical KV, taps and matching seed for {n} tokens, cuts {cuts}", flush=True)
+    if quantized:
+        assert chunks and all(widths == [DIM, 4096, DIM, FFN] * len(layers) for widths in chunks)
+    print(f"Byte-identical KV, taps and matching seed for {n} tokens, cuts {cuts}, fused={quantized}", flush=True)
 
 
 class Runner(unittest.TestCase):

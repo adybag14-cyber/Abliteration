@@ -8,27 +8,77 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from muse_w4a8_engine import rms_norm_fp32, rotate_half_rope
+from muse_w4a8_engine import _int8_codes, _int8_scale, rms_norm_fp32, rotate_half_rope
 from . import muse_262k_cuda as cuda
-from .layout import DIM, STAGE, WINDOW
+from .layout import DIM, FFN, STAGE, WINDOW
 
 SDPA_LIMIT = 3072  # Scratch bound imported by verify_step_sdpa.
 PREFILL_SDPA_LIMIT = 0
 BM_TOK, BLOCK_N, WARPS, STAGES = 4, 64, 8, 2
 SPLITS = 16
 ACT_BLOCK, ACT_WARPS, NORM_WARPS = 512, 2, 16
+GATE_WARPS = 8
+SWIGLU_BLOCK, SWIGLU_WARPS = 1024, 4
+
+
+@triton.jit
+def _store_quant_block(v, inv_scale, Codes, AG, row, base, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    tl.static_assert(WIDTH % 256 == 0 and BLOCK % 256 == 0)
+    q = _int8_codes(v, inv_scale)
+    col = base + tl.arange(0, BLOCK)
+    # Match the BF16 loads' eight contiguous lanes per thread. A 16-byte
+    # INT8 store would otherwise change the FP32 RMS reduction order.
+    dst = tl.max_contiguous(Codes + row * WIDTH + col, 8)
+    tl.store(dst, q.to(tl.int8), col < WIDTH)
+    sums = tl.sum(tl.reshape(q, (BLOCK // 256, 256)), 1)
+    group = base // 256 + tl.arange(0, BLOCK // 256)
+    tl.store(AG + row * (WIDTH // 256) + group, sums, group < WIDTH // 256)
+
+
+@triton.jit
+def _quant_row_bf16(h, Codes, Scales, AG, row, WIDTH: tl.constexpr):
+    # h already carries the BF16 rounding of the unfused epilogue. Its
+    # padded lanes are zero, and the scale must round to FP16 before reuse.
+    v = h.to(tl.float32)
+    scale = _int8_scale(tl.max(tl.abs(v), 0))
+    tl.store(Scales + row, scale)
+    _store_quant_block(v, 1.0 / scale.to(tl.float32), Codes, AG, row, 0, WIDTH,
+                       triton.next_power_of_2(WIDTH))
+
+
+@triton.jit
+def _swiglu_block_bf16(GU, row, base, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    col = base + tl.arange(0, BLOCK)
+    ptr = GU + row * (2 * WIDTH) + col
+    g = tl.load(ptr, col < WIDTH, 0.).to(tl.float32)
+    u = tl.load(ptr + WIDTH, col < WIDTH, 0.).to(tl.float32)
+    return ((g * tl.sigmoid(g)) * u).to(tl.bfloat16)
 
 
 @triton.jit
 def _swiglu_bf16_kernel(GU, Out, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
-    # Both the checkpoint (19968) and a 20480-wide FFN tile exactly.
     tl.static_assert(WIDTH % BLOCK == 0)
     row = tl.program_id(1)
-    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    ptr = GU + row * (2 * WIDTH) + col
-    g = tl.load(ptr).to(tl.float32)
-    u = tl.load(ptr + WIDTH).to(tl.float32)
-    tl.store(Out + row * WIDTH + col, ((g * tl.sigmoid(g)) * u).to(tl.bfloat16))
+    base = tl.program_id(0) * BLOCK
+    h = _swiglu_block_bf16(GU, row, base, WIDTH, BLOCK)
+    tl.store(Out + row * WIDTH + base + tl.arange(0, BLOCK), h)
+
+
+@triton.jit
+def _swiglu_quant_bf16_kernel(GU, Codes, Scales, AG, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    # Reduce once per row, then recompute a tile at a time. The last tile
+    # contains just two real groups at width 19968.
+    maxima = tl.zeros((BLOCK,), tl.float32)
+    for base in tl.range(0, WIDTH, BLOCK, num_stages=1):
+        h = _swiglu_block_bf16(GU, row, base, WIDTH, BLOCK)
+        maxima = tl.maximum(maxima, tl.abs(h.to(tl.float32)))
+    scale = _int8_scale(tl.max(maxima, 0))
+    tl.store(Scales + row, scale)
+    inv_scale = 1.0 / scale.to(tl.float32)
+    for base in tl.range(0, WIDTH, BLOCK, num_stages=1):
+        h = _swiglu_block_bf16(GU, row, base, WIDTH, BLOCK)
+        _store_quant_block(h.to(tl.float32), inv_scale, Codes, AG, row, base, WIDTH, BLOCK)
 
 
 @triton.jit
@@ -49,8 +99,15 @@ def _rms_norm_bf16_kernel(X, W, Out, stride_x: tl.constexpr, stride_o: tl.conste
 
 
 @triton.jit
-def _residual_add_rms_norm_bf16_kernel(X, Y, W_post, W_pre, H_out,
-                                      D: tl.constexpr, HAS_PRE: tl.constexpr):
+def _rms_norm_quant_bf16_kernel(X, W, Codes, Scales, AG, stride_x: tl.constexpr, D: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, triton.next_power_of_2(D))
+    x = tl.load(X + row * stride_x + col, col < D, 0.).to(tl.float32)
+    _quant_row_bf16(_weighted_rms(x, W, col, D, 1e-5), Codes, Scales, AG, row, D)
+
+
+@triton.jit
+def _add_post_norm(X, Y, W_post, D: tl.constexpr):
     col = tl.arange(0, triton.next_power_of_2(D))
     off = tl.program_id(0) * D + col
     y = tl.load(Y + off, col < D, 0.).to(tl.float32)
@@ -60,9 +117,27 @@ def _residual_add_rms_norm_bf16_kernel(X, Y, W_post, W_pre, H_out,
     post = _weighted_rms(y, W_post, col, D, 1e-8)
     residual = (x + post.to(tl.float32)).to(tl.bfloat16)
     tl.store(X + off, residual, col < D)
+    return residual
+
+
+@triton.jit
+def _residual_add_rms_norm_bf16_kernel(X, Y, W_post, W_pre, H_out,
+                                      D: tl.constexpr, HAS_PRE: tl.constexpr):
+    residual = _add_post_norm(X, Y, W_post, D)
     if HAS_PRE:
+        col = tl.arange(0, triton.next_power_of_2(D))
+        off = tl.program_id(0) * D + col
         h = _weighted_rms(residual.to(tl.float32), W_pre, col, D, 1e-5)
         tl.store(H_out + off, h, col < D)
+
+
+@triton.jit
+def _residual_add_rms_norm_quant_bf16_kernel(X, Y, W_post, W_pre, Codes, Scales, AG,
+                                            D: tl.constexpr):
+    residual = _add_post_norm(X, Y, W_post, D)
+    col = tl.arange(0, triton.next_power_of_2(D))
+    h = _weighted_rms(residual.to(tl.float32), W_pre, col, D, 1e-5)
+    _quant_row_bf16(h, Codes, Scales, AG, tl.program_id(0), D)
 
 
 @triton.jit
@@ -104,6 +179,15 @@ def _sigmoid_gate_bf16_kernel(Raw, Y, Out, BLOCK: tl.constexpr):
     og = tl.load(Raw + row * 8704 + 4608 + col).to(tl.float32)
     y = tl.load(Y + off).to(tl.float32)
     tl.store(Out + off, (tl.sigmoid(og) * y).to(tl.bfloat16))
+
+
+@triton.jit
+def _sigmoid_gate_quant_bf16_kernel(Raw, Y, Codes, Scales, AG):
+    row = tl.program_id(0)
+    col = tl.arange(0, 4096)
+    og = tl.load(Raw + row * 8704 + 4608 + col).to(tl.float32)
+    y = tl.load(Y + row * 4096 + col).to(tl.float32)
+    _quant_row_bf16((tl.sigmoid(og) * y).to(tl.bfloat16), Codes, Scales, AG, row, 4096)
 
 
 @triton.jit
@@ -304,9 +388,31 @@ def gather(bank, start, end, pos=None, mask=None, depths=None, row=0):
     return k, v
 
 
+def _quant_scratch(n, device):
+    # Each projection consumes its input on the same stream before the next
+    # epilogue overwrites it. Slice the flat storage first to keep rows packed.
+    widths = (4096, DIM, FFN, 20480)
+    codes = torch.empty(n * max(widths), device=device, dtype=torch.int8)
+    scales = torch.empty(n, device=device, dtype=torch.float16)
+    sums = torch.empty(n * (max(widths) // 256), device=device, dtype=torch.int32)
+    return {k: (codes[:n * k].view(n, k), scales, sums[:n * (k // 256)].view(n, k // 256))
+            for k in widths}
+
+
+def _chunk_scratch(x):
+    return _quant_scratch(x.size(1), x.device) if x.is_cuda else None
+
+
+def _quant_for(scratch, proj, width):
+    if scratch is not None and hasattr(proj, "forward_quantized"):
+        return scratch.get(width)
+
+
 def _project(proj, x):
-    # M=1 selects the model's decode GEMV, which sums groups in a different
-    # order. Keep a singleton on the same batched W4A8 path as a longer prompt.
+    if isinstance(x, tuple):
+        return proj.forward_quantized(*x, force_batched=True).unsqueeze(0)
+    # Legacy projections have no way to suppress the different decode GEMV
+    # reduction order. Keep their singleton on the batched path too.
     if x.size(1) == 1:
         return proj.forward(x.expand(-1, 2, -1))[:, :1]
     return proj.forward(x)
@@ -360,8 +466,11 @@ def _qkv_norm_rope(raw, cos, sin, q_scale, is_global):
     return q, k.contiguous(), v.view(n, 2, 128).transpose(0, 1).contiguous()
 
 
-def _sigmoid_gate(raw, y):
+def _sigmoid_gate(raw, y, quant=None):
     n = raw.size(1)
+    if quant is not None:
+        _sigmoid_gate_quant_bf16_kernel[(n,)](raw, y, *quant, num_warps=GATE_WARPS)
+        return quant
     if not _use_triton(raw):
         return (torch.sigmoid(raw[..., 4608:].float()) * y.view(1, n, 4096).float()).bfloat16()
     out = raw.new_empty((1, n, 4096))
@@ -369,7 +478,7 @@ def _sigmoid_gate(raw, y):
     return out
 
 
-def _attend(layer, bank, h, start, cos, sin):
+def _attend(layer, bank, h, start, cos, sin, scratch=None):
     raw = _project(layer.qkvg_proj, h)
     q, k, v = _qkv_norm_rope(raw, cos, sin, layer.q_scale, layer.is_global)
     if layer.is_global:
@@ -378,10 +487,15 @@ def _attend(layer, bank, h, start, cos, sin):
     if not layer.is_global:
         # The old ring is still needed by the earliest queries of this chunk.
         cuda.prefill_write_q4_kv_b1(bank, start, k, v)
-    return _project(layer.o_proj, _sigmoid_gate(raw, y))
+    quant = _quant_for(scratch, layer.o_proj, 4096)
+    return _project(layer.o_proj, _sigmoid_gate(raw, y, quant))
 
 
-def _swiglu(gu):
+def _swiglu(gu, quant=None):
+    if quant is not None:
+        _swiglu_quant_bf16_kernel[(gu.size(1),)](
+            gu, *quant, gu.size(2) // 2, SWIGLU_BLOCK, num_warps=SWIGLU_WARPS)
+        return quant
     if not _use_triton(gu):
         gate, up = gu.chunk(2, dim=-1)
         gate = gate.float()
@@ -392,7 +506,11 @@ def _swiglu(gu):
     return act
 
 
-def _input_norm(x, weight):
+def _input_norm(x, weight, quant=None):
+    if quant is not None:
+        _rms_norm_quant_bf16_kernel[(x.size(1),)](
+            x, weight, *quant, x.stride(1), DIM, num_warps=NORM_WARPS)
+        return quant
     if not _use_triton(x):
         return rms_norm_fp32(x, weight, 1e-5)
     h = torch.empty_like(x)
@@ -401,11 +519,18 @@ def _input_norm(x, weight):
     return h
 
 
-def _residual_norm(x, y, post, pre, h):
+def _residual_norm(x, y, post, pre, h, quant=None):
+    if quant is not None:
+        _residual_add_rms_norm_quant_bf16_kernel[(x.size(1),)](
+            x, y, post, pre, *quant, DIM, num_warps=NORM_WARPS)
+        return x, quant
     if not _use_triton(x):
         x = x + rms_norm_fp32(y, post, 1e-8)
         return x, rms_norm_fp32(x, pre, 1e-5) if pre is not None else None
-    # Reuse the projection input buffer for every norm in this chunk.
+    # A mixed layer can switch back to a BF16 projection. The final residual
+    # has no consumer for H_out, so it needs no new buffer.
+    if isinstance(h, tuple):
+        h = torch.empty_like(x) if pre is not None else x
     _residual_add_rms_norm_bf16_kernel[(x.size(1),)](
         x, y, post, pre if pre is not None else post, h, DIM, pre is not None, num_warps=NORM_WARPS)
     return x, h
@@ -422,16 +547,23 @@ def run_chunk(engine, banks, tokens, start, taps, *, tap_slice=None):
     x = engine.embed(tokens)
     pos = torch.arange(start, start + n, device=x.device)
     cos, sin = engine._make_rope(pos[None])
-    h = _input_norm(x, engine.layers[0].input_layernorm)
+    scratch = _chunk_scratch(x)
+    first = engine.layers[0]
+    h = _input_norm(x, first.input_layernorm, _quant_for(scratch, first.qkvg_proj, DIM))
     for i, (layer, bank) in enumerate(zip(engine.layers, banks, strict=True)):
-        y = _attend(layer, bank, h, start, cos, sin)
-        x, h = _residual_norm(x, y, layer.post_attention_layernorm, layer.pre_feedforward_layernorm, h)
+        y = _attend(layer, bank, h, start, cos, sin, scratch)
+        x, h = _residual_norm(x, y, layer.post_attention_layernorm, layer.pre_feedforward_layernorm,
+                              h, _quant_for(scratch, layer.gate_up_proj, DIM))
         del y
-        act = _swiglu(_project(layer.gate_up_proj, h))
+        gu = _project(layer.gate_up_proj, h)
+        act = _swiglu(gu, _quant_for(scratch, layer.down_proj, gu.size(2) // 2))
+        del gu
         y = _project(layer.down_proj, act)
         del act
-        pre = engine.layers[i + 1].input_layernorm if i + 1 < len(engine.layers) else None
-        x, h = _residual_norm(x, y, layer.post_feedforward_layernorm, pre, h)
+        nxt = engine.layers[i + 1] if i + 1 < len(engine.layers) else None
+        pre = nxt.input_layernorm if nxt is not None else None
+        quant = _quant_for(scratch, nxt.qkvg_proj, DIM) if nxt is not None else None
+        x, h = _residual_norm(x, y, layer.post_feedforward_layernorm, pre, h, quant)
         del y
         if i in taps:
             taps[i].copy_(x[0, -1 if tap_slice is None else tap_slice])

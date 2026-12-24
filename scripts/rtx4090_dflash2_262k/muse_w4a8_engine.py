@@ -151,6 +151,17 @@ def _dp4a_u8_s8(a, b, c):
 
 
 @triton.jit
+def _int8_scale(amax):
+    return tl.maximum(amax * (1.0 / 127.0), 2.0**-24).to(tl.float16)
+
+
+@triton.jit
+def _int8_codes(v, inv_scale):
+    q = tl.extra.cuda.libdevice.rint(v * inv_scale)
+    return tl.maximum(tl.minimum(q, 127.0), -127.0).to(tl.int32)
+
+
+@triton.jit
 def _act_quant_int8_kernel(
     X_ptr, XQ_ptr, XS_ptr, AG_ptr,
     K: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK_K: tl.constexpr,
@@ -163,7 +174,7 @@ def _act_quant_int8_kernel(
         mask = idx < K
         v = tl.load(X_ptr + row * K + idx, mask=mask, other=0.0).to(tl.float32)
         amax = tl.maximum(amax, tl.max(tl.abs(v), axis=0))
-    scale = tl.maximum(amax * (1.0 / 127.0), 2.0**-24).to(tl.float16)
+    scale = _int8_scale(amax)
     tl.store(XS_ptr + row, scale)
     inv_scale = 1.0 / scale.to(tl.float32)
 
@@ -171,8 +182,7 @@ def _act_quant_int8_kernel(
     for g in range(0, NG):
         g_offs = g * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
         v = tl.load(X_ptr + row * K + g_offs).to(tl.float32)
-        q = tl.extra.cuda.libdevice.rint(v * inv_scale)
-        q = tl.maximum(tl.minimum(q, 127.0), -127.0).to(tl.int32)
+        q = _int8_codes(v, inv_scale)
         tl.store(XQ_ptr + row * K + g_offs, q.to(tl.int8))
         tl.store(AG_ptr + row * NG + g, tl.sum(q, axis=0))
 
@@ -188,7 +198,7 @@ def quantize_int8_act(x: torch.Tensor):
     return codes, a_sc, ag
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
 def _q4_zpf16_a8_prefill_kernel(
     A, AS, AG, B, WS, WO, Y, M,
     N: tl.constexpr, K: tl.constexpr,
@@ -209,7 +219,9 @@ def _q4_zpf16_a8_prefill_kernel(
     n_mask = n < N
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
 
-    for g0 in tl.static_range(0, G, 16):
+    # Keep one correction tile live at a time. Unrolling all five down-proj
+    # tiles spills the accumulator on SM89. The dot order stays unchanged.
+    for g0 in tl.range(0, G, 16, num_stages=1):
         g = g0 + tl.arange(0, 16)
         asum = tl.load(AG + m[:, None] * G + g[None, :], m_mask[:, None] & (g < G)[None, :], 0)
         meta = n[None, :] * G + g[:, None]
@@ -276,6 +288,17 @@ def fractional_q4_qdq(x: torch.Tensor, group_size: int = 32) -> torch.Tensor:
     return ((codes + offset) * scale).flatten(-2).to(x.dtype)
 
 
+def _prefill_tile(m: int):
+    """SM89 block M/N/K, warps and pipeline stages."""
+    if m >= 128:
+        return 64, 128, 64, 4, 3
+    if m > 48:
+        return 32, 128, 64, 4, 3
+    if m > 16:
+        return 32, 64, 128, 4, 2
+    return 16, 64, 128, 4, 2
+
+
 class Q4W4A8Linear:
     def __init__(self, q_lin: torch.Tensor, scale: torch.Tensor, offset: torch.Tensor):
         self.q_lin = q_lin
@@ -285,29 +308,38 @@ class Q4W4A8Linear:
         self.K = q_lin.shape[1] * 2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        orig_shape = x.shape[:-1]
-        x2 = x.reshape(-1, self.K).contiguous()
-        M = x2.shape[0]
-        y = torch.empty((M, self.N), dtype=torch.bfloat16, device=x.device)
-        codes, a_sc, ag = quantize_int8_act(x2)
-        if M == 1:
+        quantized = quantize_int8_act(x.reshape(-1, self.K))
+        return self.forward_quantized(*quantized).reshape(*x.shape[:-1], self.N)
+
+    def forward_quantized(self, codes: torch.Tensor, a_sc: torch.Tensor, ag: torch.Tensor,
+                          *, force_batched: bool = False) -> torch.Tensor:
+        """Project packed, row-major activations to [M, N], optionally bypassing decode GEMV."""
+        if codes.ndim != 2 or codes.size(1) != self.K or self.K % 256:
+            raise ValueError(f"Expected [M, {self.K}] codes with groups of 256")
+        M = codes.size(0)
+        if a_sc.shape != (M,) or ag.shape != (M, self.K // 256):
+            raise ValueError("Expected [M] activation scales and [M, K // 256] group sums")
+        if codes.dtype != torch.int8 or a_sc.dtype != torch.float16 or ag.dtype != torch.int32:
+            raise TypeError("Expected int8 codes, float16 scales and int32 group sums")
+        if not (codes.is_contiguous() and a_sc.is_contiguous() and ag.is_contiguous()):
+            raise ValueError("Quantized activations must be contiguous")
+        if not (codes.device == a_sc.device == ag.device == self.q_lin.device):
+            raise ValueError("Quantized activations and weights must share a device")
+
+        y = torch.empty((M, self.N), dtype=torch.bfloat16, device=codes.device)
+        if M == 1 and not force_batched:
             bn = 16
             _q4_zpf16_a8_gemv_kernel[(triton.cdiv(self.N, bn),)](
                 codes, a_sc, ag, self.q_lin, self.scale, self.offset, y, self.N, self.K, bn, num_warps=4
             )
         else:
-            if M >= 128:
-                bm, bn, bk, nw, st = 128, 128, 64, 8, 3
-            elif M > 16:
-                bm, bn, bk, nw, st = 32, 128, 64, 4, 3
-            else:
-                bm, bn, bk, nw, st = 16, 128, 64, 4, 3
+            bm, bn, bk, nw, st = _prefill_tile(M)
             grid = (triton.cdiv(M, bm) * triton.cdiv(self.N, bn),)
             _q4_zpf16_a8_prefill_kernel[grid](
                 codes, a_sc, ag, self.q_lin, self.scale, self.offset, y,
                 M, self.N, self.K, bm, bn, bk, st, num_warps=nw, num_stages=st
             )
-        return y.reshape(*orig_shape, self.N)
+        return y
 
     def dequant_fp32(self) -> torch.Tensor:
         return dequant_q4_linear(self.q_lin, self.scale, self.offset)
