@@ -1,7 +1,7 @@
 """Single-request Muse-Glimmer verifier with hybrid Global and ring SWA KV.
 
 Keep the model and all buffers alive on a single CUDA stream. Except for the
-owned prefill_with_taps tail, returned buffers are reused by the next call.
+owned prefill tails, returned buffers are reused by the next call.
 The confirmed capacity excludes 32 private proposal slots. A full cache can
 still be verified (e.g. for profiling), but cannot accept another token.
 """
@@ -278,6 +278,16 @@ class MuseGlimmer262KSpecEngine:
         self.logits_buf = self._logits[:0]
 
     @torch.inference_mode()
+    def restore_position(self, pos: int) -> None:
+        """Publish the length of KV already restored by the caller on this stream."""
+        pos = index(pos)
+        if not 0 <= pos <= self.max_seq_len:
+            raise ValueError("Position outside KV capacity")
+        self._clear()
+        self.pos_buf.fill_(pos)
+        self._position = pos
+
+    @torch.inference_mode()
     def prefill_chunked(self, prompt_ids, chunk_size=1024, *, progress=None):
         """Replace the request. Return the pending token and [len(taps),DIM] last-token taps."""
         # Preserve the progress callback's known total for legacy generator callers.
@@ -299,13 +309,30 @@ class MuseGlimmer262KSpecEngine:
             raise ValueError("tail_len must be positive")
         return self._prefill(prompt_ids, tail_len, chunk_size, progress)
 
-    def _prefill(self, prompt_ids, tail_len, chunk_size, progress):
+    @torch.inference_mode()
+    def prefill_suffix_with_taps(self, suffix_ids, start_pos: int, *, tail_len: int = WINDOW,
+                                 chunk_size: int = 1024, progress=None):
+        """Append to confirmed KV. Progress counts suffix tokens, tap positions are absolute.
+
+        Only the suffix contributes to the owned tail. If processing is interrupted,
+        the ring may have been overwritten. Restore a snapshot or prefill anew.
+        """
+        start_pos = index(start_pos)
+        if start_pos != self.position:
+            raise ValueError("start_pos must equal the confirmed position")
+        tail_len = index(tail_len)
+        if tail_len < 1:
+            raise ValueError("tail_len must be positive")
+        return self._prefill(suffix_ids, tail_len, chunk_size, progress, start_pos=start_pos)
+
+    def _prefill(self, prompt_ids, tail_len, chunk_size, progress, *, start_pos=0):
         chunk_size = index(chunk_size)
         if not 1 <= chunk_size <= 1024:
             raise ValueError("chunk_size must be in 1..1024")
+        capacity = self.max_seq_len - start_pos
         total = len(prompt_ids) if hasattr(prompt_ids, "__len__") else None
         if total is not None:
-            if not 1 <= total <= self.max_seq_len:
+            if not 1 <= total <= capacity:
                 raise ValueError("Invalid prompt or prompt exceeds KV capacity")
             if isinstance(prompt_ids, (list, tuple, range)) and any(
                     not 0 <= index(token) < VOCAB for token in prompt_ids):
@@ -329,6 +356,8 @@ class MuseGlimmer262KSpecEngine:
             ids = map(index, prompt_ids)
         pending = deque()
         start, tail, tail_start = 0, None, None
+        # Invalidate pending proposals and the host position before the first
+        # in-place KV write. _clear leaves the confirmed KV tensors untouched.
         self._clear()
         with torch.cuda.device(self.device):
             while total is None or start < total:
@@ -338,13 +367,13 @@ class MuseGlimmer262KSpecEngine:
                 else:
                     # Unknown-length streams need enough lookahead to decide whether
                     # this chunk overlaps the suffix before running its first layer.
-                    need = (min(self.max_seq_len + 1 - start, chunk_size + tail_len)
+                    need = (min(capacity + 1 - start, chunk_size + tail_len)
                             if total is None else min(chunk_size, total - start))
                     pending.extend(islice(ids, max(0, need - len(pending))))
                     if total is None and len(pending) < need:
                         total = start + len(pending)
                     n = min(chunk_size, len(pending))
-                    if not n or start + len(pending) > self.max_seq_len:
+                    if not n or start + len(pending) > capacity:
                         raise ValueError("Invalid prompt or prompt exceeds KV capacity")
                     chunk = [pending.popleft() for _ in range(n)]
                     if min(chunk) < 0 or max(chunk) >= VOCAB:
@@ -362,22 +391,30 @@ class MuseGlimmer262KSpecEngine:
                     taps = dict(zip(self.taps, dst.unbind(1), strict=True))
                 elif end == total:
                     taps = dict(zip(self.taps, self._hidden[0].unbind(), strict=True))
-                x = run_chunk(self.engine, self._kv, tokens, start, taps, tap_slice=tap_slice)
+                x = run_chunk(self.engine, self._kv, tokens, start_pos + start, taps, tap_slice=tap_slice)
                 if progress:
                     progress(end, total)
                 start = end
             if tail is not None:
                 self._hidden[0].copy_(tail[-1])
+                tail_start += start_pos
             e = self.engine
             h = F.rms_norm(x.float(), (DIM,), e.norm_weight, 1e-5).bfloat16()
-            raw = e.lm_head.forward(h).float()
-            logits = torch.tanh(raw * (e.output_multiplier / e.softcap)) * e.softcap
+            raw = e.lm_head.forward(h).reshape(1, -1)
             if self.save_logits:
                 self.logits_buf = self._logits[:1]
-                self.logits_buf[0].copy_(logits.view(-1))
-            self._ids[0].copy_(logits.argmax())
-            self.pos_buf.fill_(total)
-            self._position = total
+            # The extension bakes in the checkpoint's multiplier and softcap.
+            if (raw.is_cuda and raw.dtype == torch.bfloat16
+                    and e.output_multiplier == 0.19611613513818404 and e.softcap == 20.0):
+                cuda.softcap_argmax_m_b1(raw, self.logits_buf if self.save_logits else None,
+                                         self._ids[:1])
+            else:
+                logits = torch.tanh(raw.float() * (e.output_multiplier / e.softcap)) * e.softcap
+                if self.save_logits:
+                    self.logits_buf[0].copy_(logits.view(-1))
+                self._ids[0].copy_(logits.argmax())
+            self.pos_buf.fill_(start_pos + total)
+            self._position = start_pos + total
             return int(self._ids[0].item()), tail, tail_start
 
     def prefill(self, prompt_ids):

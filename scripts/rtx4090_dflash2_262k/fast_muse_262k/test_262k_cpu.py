@@ -74,14 +74,40 @@ def triton_text(cubin, name):
 
 
 def run_interpreter():
-    """Execute both streaming variants, including their partial last query tile.
+    """Execute the actual Triton indexing, masks, Q4 decode and reductions on CPU."""
+    from triton import language as tl
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
 
-    Q=0 makes the exact output the mean of the visible values. Use a FP32
-    store to inspect the accumulator before the interpreter's BF16 truncation.
-    """
     assert os.environ["TRITON_INTERPRET"] == "1"
-    for packed, window in ((True, 0), (True, 64), (True, 88), (False, 0)):
-        p, n = (53 if packed else 2171), 35
+    # Triton 3.6's NumPy dot treats BF16 storage as uint16 numbers and its
+    # default FP32 -> BF16 cast truncates. Model the two conversions on CPU.
+    create_dot = InterpreterBuilder.create_dot
+    create_trunc = InterpreterBuilder.create_fp_trunc
+
+    def bf16_dot(builder, a, b, d, precision, imprecise):
+        assert a.dtype == b.dtype == tl.bfloat16 and d.dtype == tl.float32
+        return create_dot(builder, builder.cast_impl(a, tl.float32), builder.cast_impl(b, tl.float32),
+                          d, precision, imprecise)
+
+    def bf16_trunc(builder, src, ty):
+        if src.dtype == tl.float32 and ty.scalar == tl.bfloat16:
+            bits = torch.from_numpy(src.data).bfloat16().view(torch.uint16).numpy()
+            return TensorHandle(bits, tl.bfloat16)
+        return create_trunc(builder, src, ty)
+
+    with patch.object(InterpreterBuilder, "create_dot", bf16_dot), \
+            patch.object(InterpreterBuilder, "create_fp_trunc", bf16_trunc):
+        check_streaming_attention()
+        check_nonuniform_suffix()
+
+
+def check_streaming_attention():
+    # With Q=0 the exact output is the visible mean. Inspect FP32 stores
+    # before the final BF16 conversion.
+    for p, n, window in ((53, 35, 0), (53, 35, 64), (53, 35, 88), (2171, 35, None),
+                         (0, 1, 0), (2048, 1, None), (4095, 3, None), (15000, 1, 0),
+                         (4095, 3, 2080), (4099, 1, 4100)):
+        packed = window is not None
         end = p + n
         q = torch.zeros([n, 32, 128], dtype=torch.bfloat16)
         val = ((torch.arange(end)[:, None] % 7) + (torch.arange(128)[None, :] % 16) - 10).bfloat16()
@@ -98,12 +124,61 @@ def run_interpreter():
             kc[:, torch.arange(p - WINDOW, p) & 2047] = val[:, p-WINDOW:p]
             km = kc
         out = torch.zeros_like(q, dtype=torch.float32)
-        prefill._prefill_attention[(2, 17)](
-            q, bf, bf, kc, km, kc, km, out, p, n, kc.size(1), window, packed,
-            prefill.BLOCK_M, prefill.BLOCK_N, num_warps=prefill.WARPS, num_stages=1)
+        grid = ((n + p % prefill.BM_TOK + prefill.BM_TOK - 1) // prefill.BM_TOK, 2)
+        inputs = (q, bf, bf, kc, km, kc, km)
+        bounds = (p, n, kc.size(1), window or 0)
+        tile = (prefill.BM_TOK, prefill.BLOCK_N, prefill.SPLITS)
+        prefill._prefill_attention_gqa16[grid](
+            *inputs, out, *bounds, packed, *tile, num_warps=prefill.WARPS, num_stages=prefill.STAGES)
         want = torch.stack([val[:, (0 if packed else i+1-WINDOW):i+1].float().mean(1)
                             for i in range(p, end)])
-        torch.testing.assert_close(out[:, [0, 16]], want, rtol=0, atol=0)
+        torch.testing.assert_close(out, want.repeat_interleave(16, 1), rtol=0, atol=0)
+        if packed and end > 4096:
+            parts = torch.full((n*32, prefill.SPLITS, 132), float("nan"))
+            prefill._prefill_attention_gqa16_splitk[(*grid, prefill.SPLITS)](
+                *inputs, parts, *bounds, *tile, num_warps=prefill.WARPS, num_stages=prefill.STAGES)
+            merged = torch.empty_like(out)
+            prefill._merge_gqa16_splitk[(n*32,)](parts, merged, prefill.SPLITS, num_warps=1)
+            torch.testing.assert_close(merged, out, rtol=0, atol=0)
+    assert not torch.cuda.is_initialized()
+
+
+def check_nonuniform_suffix():
+    # The cold tile and the suffix share its last query, with distinct Q for
+    # each head. Force the regular grid for the cold tile and use the real
+    # stream dispatcher for the single-token hit at a non-aligned position.
+    p, n = 4096, prefill.BM_TOK
+    gen = torch.Generator().manual_seed(2412)
+    q = (torch.randn(n, 32, 128, generator=gen) / 4).bfloat16()
+    keys, values = [torch.randint(-8, 8, (2, p+n, 128), generator=gen).bfloat16() for _ in range(2)]
+    for data in (keys, values):
+        data[..., ::32], data[..., 1::32] = -8, 7  # exactly representable Q4
+    values.div_(8)
+    for packed in (True, False):
+        if packed:
+            bank = cpu_global(p+n, 2080)
+            cpu_write_global(bank, 0, keys, values)
+            k, v, kc, km, vc, vm = bank
+        else:
+            k, v = (x[:, p:].contiguous() for x in (keys, values))
+            kc, vc = bank = tuple(F.pad(x[:, p-WINDOW:p], (0, 0, 0, STAGE)) for x in (keys, values))
+            km, vm = kc, vc
+        out = torch.empty_like(q)
+        prefill._prefill_attention_gqa16[(1, 2)](
+            q, k, v, kc, km, vc, vm, out, p, n, kc.size(1), 2080 if packed else 0, packed,
+            prefill.BM_TOK, prefill.BLOCK_N, prefill.SPLITS,
+            num_warps=prefill.WARPS, num_stages=prefill.STAGES)
+        if not packed:
+            for ring, x in zip(bank, (keys, values)):
+                ring[:, :n-1] = x[:, p:-1]
+        suffix = prefill.stream(q[-1:], keys[:, -1:].contiguous(), values[:, -1:].contiguous(),
+                                bank, p+n-1)
+        torch.testing.assert_close(suffix, out[-1:], atol=0, rtol=0)
+        # Check the head routing and values independently of the shared code.
+        lo = 0 if packed else p+n-WINDOW
+        score = q[-1].float().view(2, 16, 128) @ keys[:, lo:].float().transpose(1, 2)
+        ref = ((score / 128**.5).softmax(-1) @ values[:, lo:].float()).view_as(suffix)
+        torch.testing.assert_close(suffix.float(), ref, atol=.002, rtol=0)
     assert not torch.cuda.is_initialized()
 
 
@@ -252,19 +327,36 @@ class Build(unittest.TestCase):
         from triton.backends.compiler import GPUTarget
         from triton.compiler import ASTSource
 
-        fn = prefill._prefill_attention
         stats = {}
         # Pass the target explicitly, so Triton never asks a device about its architecture.
         with tempfile.TemporaryDirectory(dir=HERE) as tmp, patch.dict(os.environ, TRITON_CACHE_DIR=tmp):
-            for packed in (False, True):
+            for variant in ("swa", "hybrid", "split", "merge"):
+                packed = variant != "swa"
                 sig = ["*bf16"]*3 + (["*u8", "*fp16"]*2 if packed else ["*bf16"]*4)
-                sig += ["*bf16"] + ["i32"]*4 + ["constexpr"]*3
+                sig += ["*fp32" if variant == "split" else "*bf16"] + ["i32"]*4
+                const = dict(BM_TOK=prefill.BM_TOK, BN=prefill.BLOCK_N, SPLITS=prefill.SPLITS)
+                options = dict(num_warps=prefill.WARPS, num_stages=prefill.STAGES)
+                if variant == "merge":
+                    fn = prefill._merge_gqa16_splitk
+                    sig, const, options = ["*fp32", "*bf16"], dict(SPLITS=prefill.SPLITS), dict(num_warps=1)
+                elif variant == "split":
+                    fn = prefill._prefill_attention_gqa16_splitk
+                else:
+                    fn = prefill._prefill_attention_gqa16
+                    const.update(GLOBAL=packed)
+                sig += ["constexpr"]*len(const)
                 src = ASTSource(fn, signature=dict(zip(fn.arg_names, sig, strict=True)),
-                                constexprs=dict(GLOBAL=packed, BM=prefill.BLOCK_M, BN=prefill.BLOCK_N),
-                                attrs={(i,): [["tt.divisibility", 16]] for i in range(8)})
-                kernel = triton.compile(src, target=GPUTarget("cuda", 89, 32),
-                                        options=dict(num_warps=prefill.WARPS, num_stages=1))
+                                constexprs=const, attrs={(i,): [["tt.divisibility", 16]]
+                                                        for i, ty in enumerate(sig) if ty.startswith("*")})
+                kernel = triton.compile(src, target=GPUTarget("cuda", 89, 32), options=options)
                 self.assertLess(kernel.metadata.shared, 99 * 1024)
+                if variant != "merge":
+                    dots = [line for line in kernel.asm["ttir"].splitlines() if "tt.dot " in line]
+                    self.assertEqual(len(dots), 4 if packed else 2)
+                    for dot in dots:
+                        self.assertEqual(dot.count("xbf16>"), 2)
+                        self.assertIn("xf32>", dot)
+                    self.assertIn("cp.async.", kernel.asm["ptx"])
                 path = Path(tmp) / "stream.ptx"
                 path.write_text(kernel.asm["ptx"], encoding="utf-8")
                 result = subprocess.run([build_ext.CUDA / "bin/ptxas.exe", "-arch=sm_89", "-v",
@@ -284,12 +376,13 @@ class Build(unittest.TestCase):
                 raw.write_bytes(triton_text(kernel.asm["cubin"], kernel.name))
                 native_sass = subprocess.check_output([build_ext.CUDA / "bin/nvdisasm.exe",
                                                        "--binary", "SM89", raw], text=True)
-                self.assertIn("HMMA.16816.F32.BF16", native_sass)
+                if variant != "merge":
+                    self.assertIn("HMMA.16816.F32.BF16", native_sass)
                 self.assertNotRegex(native_sass, r"\b(?:LDL|STL|TF32)\b")
                 regs = int(re.search(r"Used (\d+) registers", result.stdout)[1])
-                stats["hybrid" if packed else "swa"] = dict(registers=regs, shared=kernel.metadata.shared,
-                                                          spill_stores=0, spill_loads=0, stack_bytes=0,
-                                                          ldl_count=0, stl_count=0)
+                stats[variant] = dict(registers=regs, shared=kernel.metadata.shared,
+                                      spill_stores=0, spill_loads=0, stack_bytes=0,
+                                      ldl_count=0, stl_count=0)
         STATS["offline_triton_attention"] = stats
         self.assertFalse(torch.cuda.is_initialized())
 
@@ -297,7 +390,38 @@ class Build(unittest.TestCase):
         subprocess.run([sys.executable, "-B", "-c",
                         "from fast_muse_262k.test_262k_cpu import run_interpreter; run_interpreter()"],
                        cwd=ROOT, check=True,
-                       env=dict(os.environ, TRITON_INTERPRET="1", OMP_NUM_THREADS="1"))
+                       env=dict(os.environ, TRITON_INTERPRET="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"))
+
+    def test_stream_dispatch(self):
+        # Check the launch conditions without allocating a long-context KV cache.
+        for p, n, packed, split in ((3968, 128, True, False), (3969, 128, True, True),
+                                    (15000, 16, True, True), (15000, 129, True, False),
+                                    (260000, 1, False, False), (260000, 1024, True, False)):
+            q = torch.empty(n, 32, 128, dtype=torch.bfloat16)
+            k = torch.empty(2, n, 128, dtype=torch.bfloat16)
+            bank = cpu_global(1, 0) if packed else (k, k)
+            with patch.object(prefill, "_prefill_attention_gqa16") as regular, \
+                    patch.object(prefill, "_prefill_attention_gqa16_splitk") as parallel, \
+                    patch.object(prefill, "_merge_gqa16_splitk") as merge:
+                out = prefill.stream(q, k, k, bank, p)
+            self.assertEqual(out.shape, q.shape)
+            self.assertEqual(out.dtype, q.dtype)
+            tiles = (p+n+prefill.BM_TOK-1)//prefill.BM_TOK - p//prefill.BM_TOK
+            if split:
+                regular.__getitem__.assert_not_called()
+                parallel.__getitem__.assert_called_once_with((tiles, 2, prefill.SPLITS))
+                merge.__getitem__.assert_called_once_with((n*32,))
+                parts = parallel.__getitem__.return_value.call_args.args[7]
+                self.assertEqual(parts.shape, (n*32, prefill.SPLITS, 132))
+                self.assertEqual(parts.dtype, torch.float32)
+                self.assertIs(merge.__getitem__.return_value.call_args.args[0], parts)
+            else:
+                parallel.__getitem__.assert_not_called()
+                merge.__getitem__.assert_not_called()
+                regular.__getitem__.assert_called_once_with((tiles, 2))
+            launch = (parallel if split else regular).__getitem__.return_value.call_args
+            self.assertIs(launch.args[0], q)
+            self.assertEqual(launch.kwargs, dict(num_warps=prefill.WARPS, num_stages=2))
 
 
 def tile_slots(p, path, packed, window=None):
@@ -459,6 +583,60 @@ def ordered_projection(dots, codes, scale, offset, act_scale):
 
 
 class Algebra(unittest.TestCase):
+    def test_gqa16_query_rows_and_split_coverage(self):
+        bm, bn, splits = prefill.BM_TOK, prefill.BLOCK_N, prefill.SPLITS
+        self.assertEqual(bn % bm, 0)
+        for p, n in ((0, 1), (2048, 35), (4095, 3), (15000, 16), (65537, 128),
+                     (260000, 1024), (262143, 1)):
+            begin = torch.arange(-(p % bm), n, bm)[:, None, None]
+            r = torch.arange(bm*16)[None, None, :]
+            kv = torch.arange(2)[None, :, None]
+            token, head = begin + r // 16, kv * 16 + r % 16
+            row = token * 32 + head
+            live = ((token >= 0) & (token < n)).expand_as(row)
+            # Build the independent layout by reshaping contiguous [T,32,128].
+            data = torch.arange(n*32*128).view(n, 2, 16, 128)
+            actual = row[live].sort().values[:, None]*128 + torch.arange(128)
+            self.assertTrue(torch.equal(actual, data.view(-1, 128)))
+            self.assertTrue(torch.equal(row // 32, token.expand_as(row)))
+            self.assertTrue(torch.equal(row % 32 // 16, kv.expand_as(row)))
+            limit = p + (begin.flatten() + bm).clamp_max(n)
+            tiles = (limit + bn - 1) // bn
+            edges = (tiles[:, None] * torch.arange(splits+1) // splits * bn).minimum(limit[:, None])
+            self.assertTrue((edges[:, 0] == 0).all() and (edges.diff(dim=1) >= 0).all())
+            self.assertTrue(torch.equal(edges[:, -1], limit))
+            # Extending a final tile cannot change how earlier keys are grouped.
+            self.assertTrue(torch.equal(tiles, (p + begin.flatten() + bm + bn - 1) // bn))
+
+    def test_split_kv_softmax_merge(self):
+        # Include empty leading partitions, very different local maxima, and
+        # a partial causal tile. The numerator is unnormalized until the end.
+        gen = torch.Generator().manual_seed(1616)
+        for n in (3, 1061, 4097):
+            scores = torch.randn(4, n, generator=gen) * 7 + torch.tensor([0., -300., 500., 10.])[:, None]
+            scores[0] = 0.
+            scores[1, max(1, n-3):] = -torch.inf
+            values = torch.randint(-7, 8, (n, 128), generator=gen).float()
+            top = torch.full((4,), -torch.inf)
+            mass = torch.zeros(4)
+            num = torch.zeros(4, 128)
+            for split in range(prefill.SPLITS):
+                lo = n * split // prefill.SPLITS
+                hi = n * (split+1) // prefill.SPLITS
+                part = scores[:, lo:hi]
+                local = F.pad(part, (0, 1), value=-torch.inf).amax(1)
+                prob = (part - torch.where(local.isfinite(), local, 0.)[:, None]).exp()
+                origin = torch.maximum(top, local)
+                safe = torch.where(origin.isfinite(), origin, 0.)
+                a, b = (top - safe).exp(), (local - safe).exp()
+                num = num*a[:, None] + (prob @ values[lo:hi])*b[:, None]
+                mass = mass*a + prob.sum(1)*b
+                top = origin
+            actual = num / mass[:, None]
+            expected = scores.double().softmax(1) @ values.double()
+            torch.testing.assert_close(actual, expected.float(), atol=3e-6, rtol=1e-6)
+            self.assertTrue(torch.equal(actual[0], values.mean(0)))
+
     def test_centered_nibble_identity(self):
         # Every combination of four nibbles exercises adjacent byte boundaries.
         u = (torch.arange(65536)[:, None] >> (4 * torch.arange(4))) & 15
@@ -1323,6 +1501,115 @@ class Controller(unittest.TestCase):
         for bad in ([], [-1], [VOCAB]):
             with self.assertRaises(ValueError):
                 spec.prefill_with_taps(bad)
+
+    def test_suffix_matches_full_prefill(self):
+        prefix = list(range(1, 14))
+        for n, tail_len, size, save in ((1, WINDOW, 1024, False), (13, 7, 4, True),
+                                       (8, 1, 3, True), (6, 10, 2, False)):
+            with self.subTest(n=n, tail_len=tail_len):
+                suffix = torch.arange(2*n, dtype=torch.int32)[::2]
+                ids = prefix + suffix.tolist()
+                spec = controller(taps=DFLASH2_TAPS, save_logits=save)
+                spec.max_seq_len = len(ids)
+                spec.engine = SimpleNamespace(norm_weight=None, output_multiplier=1., softcap=20.,
+                                              lm_head=SimpleNamespace(forward=lambda h: h[..., :20]))
+                cache = torch.full((len(ids),), -1, dtype=torch.long)
+                spec._kv = (cache,)
+                chunks, progress = [], []
+
+                def chunk(model, banks, tokens, start, taps, *, tap_slice):
+                    self.assertIs(banks, spec._kv)
+                    self.assertEqual(tokens.dtype, torch.long)
+                    end = start + tokens.size(1)
+                    chunks.append((start, end, tap_slice))
+                    self.assertEqual(tokens[0].tolist(), ids[start:end])
+                    # Stand in for a causal layer that depends on prior KV.
+                    states = tokens[0].cumsum(0) + (cache[start-1] if start else 0)
+                    cache[start:end].copy_(states)
+                    if tap_slice is None:
+                        self.assertFalse(taps)
+                    else:
+                        self.assertEqual(tuple(taps), spec.taps)
+                        for i, dst in taps.items():
+                            dst.copy_(states[tap_slice, None] + i)
+                    return F.one_hot(states[-1] % 20, DIM).view(1, 1, DIM).bfloat16()
+
+                with patch("torch.cuda.device", return_value=nullcontext()), \
+                        patch.object(engine, "run_chunk", side_effect=chunk):
+                    seed, full, _ = spec.prefill_with_taps(ids, tail_len=len(ids), chunk_size=7)
+                    expected_cache, logits = cache.clone(), spec.logits.clone()
+                    cache.fill_(-1)
+                    spec.prefill_with_taps(prefix, chunk_size=5)
+                    chunks.clear()
+                    spec._pending, spec._pending_masks = 2, (1, 3)
+                    spec._position, spec._position_dirty = 0, True  # device-only commit
+                    first, tail, tap_start = spec.prefill_suffix_with_taps(
+                        suffix, len(prefix), chunk_size=size, tail_len=tail_len,
+                        progress=lambda done, total: progress.append((done, total)))
+                k = min(n, tail_len)
+                self.assertEqual((first, tap_start), (seed, len(ids)-k))
+                self.assertTrue(torch.equal(cache, expected_cache))
+                self.assertTrue(torch.equal(spec.logits, logits))
+                self.assertEqual(tail.shape, (k, len(spec.taps), DIM))
+                self.assertEqual(tail.untyped_storage().nbytes(), k*len(spec.taps)*DIM*2)
+                self.assertTrue(torch.equal(tail, full[-k:]))
+                self.assertTrue(torch.equal(spec._hidden[0], tail[-1]))
+                spec._hidden.zero_()
+                self.assertTrue(torch.equal(tail, full[-k:]))
+                expected_chunks = []
+                for lo in range(len(prefix), len(ids), size):
+                    hi = min(lo+size, len(ids))
+                    capture = slice(max(0, tap_start-lo), hi-lo) if hi > tap_start else None
+                    expected_chunks.append((lo, hi, capture))
+                self.assertEqual(chunks, expected_chunks)
+                self.assertEqual(progress, [(end-len(prefix), n) for _, end, _ in chunks])
+                self.assertFalse(spec._position_dirty)
+                self.assertEqual((spec.position, spec.pos_buf.item()), (len(ids), len(ids)))
+                self.assertEqual((spec._pending, spec._pending_masks), (0, None))
+
+    def test_restore_position_and_suffix_guards(self):
+        spec = controller()
+        spec._pending, spec._pending_masks = 2, (1, 3)
+        spec._position_dirty = True
+        before = [t.clone() for t in (*spec.ring, *spec.packed)]
+        for bad in (-1, spec.max_seq_len + 1, 3.5):
+            with self.assertRaises((TypeError, ValueError)):
+                spec.restore_position(bad)
+        self.assertEqual((spec.pos_buf.item(), spec._pending, spec._pending_masks), (2047, 2, (1, 3)))
+        for p in (0, spec.max_seq_len, 2198):
+            spec.restore_position(p)
+            self.assertFalse(spec._position_dirty)
+            self.assertEqual((spec.pos, spec.pos_buf.item()), (p, p))
+            self.assertEqual((spec._pending, spec._pending_masks), (0, None))
+        for ids, start, kwargs in (([1], 2197, {}), ([], 2198, {}), ([1, 2, 3], 2198, {}),
+                                   ([-1], 2198, {}), ([VOCAB], 2198, {}),
+                                   ([1], 2198, dict(tail_len=0)), ([1], 2198, dict(chunk_size=0)),
+                                   ([1], 2198, dict(chunk_size=1025))):
+            with self.assertRaises(ValueError):
+                spec.prefill_suffix_with_taps(ids, start, **kwargs)
+            self.assertEqual(spec.position, 2198)
+        for old, cur in zip(before, (*spec.ring, *spec.packed), strict=True):
+            self.assertTrue(torch.equal(old, cur))
+        spec._clear()
+        with self.assertRaises(ValueError):
+            spec.prefill_suffix_with_taps([1], 0)
+
+    def test_suffix_cancellation(self):
+        spec = controller()
+        spec.engine, spec._kv = Mock(), ()
+        spec.max_seq_len = 262144
+        spec.restore_position(260000)
+        progress = Mock(side_effect=RuntimeError("cancelled"))
+        with patch("torch.cuda.device", return_value=nullcontext()), patch.object(engine, "run_chunk") as run:
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                spec.prefill_suffix_with_taps(range(1025), 260000, progress=progress)
+        progress.assert_called_once_with(1024, 1025)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[3], 260000)
+        spec.engine.lm_head.forward.assert_not_called()
+        self.assertIsNone(spec.position)
+        with self.assertRaises(ValueError):
+            spec.prefill_suffix_with_taps([1], 260000)
 
     def test_legacy_prefill_and_tensor_tail(self):
         spec = controller()
@@ -2484,6 +2771,96 @@ class Runner(unittest.TestCase):
             self.assertTrue(torch.equal(taps[0], expected[0, -1]))
             for actual, dense in zip(read(bank, p, p+n), (k,v)):
                 self.assertTrue(torch.equal(actual, dense[:, p:]))
+
+    def test_suffix_sdpa_and_kv_on_cpu(self):
+        # Exercise run_chunk with the real RoPE, SDPA, Q4 codec, tap copies and
+        # logits. Stand in for the weight projections and the native cache I/O.
+        from muse_w4a8_engine import MuseGlimmerLayerW4A8
+
+        def qkvg(h):
+            self.assertGreater(h.size(1), 1)  # never select decode GEMV
+            return torch.cat((h, h[..., :8704-DIM]), -1)
+
+        layers = [MuseGlimmerLayerW4A8(i, bool(i)) for i in range(2)]
+        for layer in layers:
+            layer.input_layernorm = layer.post_attention_layernorm = torch.ones(DIM)
+            layer.pre_feedforward_layernorm = layer.post_feedforward_layernorm = torch.ones(DIM)
+            layer.qkvg_proj = SimpleNamespace(forward=qkvg)
+            layer.o_proj = SimpleNamespace(forward=lambda h: F.pad(h, (0, DIM-4096)))
+            layer.gate_up_proj = SimpleNamespace(forward=lambda h: torch.cat((h, h), -1))
+            layer.down_proj = SimpleNamespace(forward=lambda h: h)
+
+        def write(bank, start, k, v):
+            if len(bank) == 6:
+                cpu_write_global(bank, start, k, v)
+            else:
+                for t, src in zip(bank, (k, v)):
+                    t[:, start:start+k.size(1)] = src
+
+        def read(bank, start, end):
+            if len(bank) == 6:
+                return cpu_read_global(bank, start, end)
+            return tuple(t[:, start:end] for t in bank)
+
+        def rope(pos):
+            angle = pos.float()[:, None, :, None] * torch.linspace(.001, 1., 64)
+            return angle.cos(), angle.sin()
+
+        ids = torch.arange(700)
+        embeddings = torch.randn(len(ids), DIM, generator=torch.Generator().manual_seed(427)).bfloat16()
+        spec = controller(taps=(0, 1))
+        spec.engine = SimpleNamespace(layers=layers, embed=lambda tok: embeddings[tok], _make_rope=rope,
+                                      norm_weight=None, output_multiplier=1., softcap=20.,
+                                      lm_head=SimpleNamespace(forward=lambda h: h[..., :20]))
+        ring = tuple(torch.zeros(2, WINDOW+STAGE, 128, dtype=torch.bfloat16) for _ in range(2))
+        packed = cpu_global(len(ids), 0)
+        spec._kv = (ring, packed)
+        with patch("torch.cuda.device", return_value=nullcontext()), \
+                patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
+                patch.object(prefill, "gather", side_effect=read):
+            for t in packed:
+                t.zero_()
+            first, taps, _ = spec.prefill_with_taps(ids)
+            expected = [t.clone() for t in (*ring, *packed)]
+            for p in (500, 699):
+                for t in (*ring, *packed):
+                    t.zero_()
+                spec.prefill_with_taps(ids[:p])
+                seed, tail, start = spec.prefill_suffix_with_taps(ids[p:], p)
+                self.assertEqual((seed, start, spec.position), (first, p, len(ids)))
+                self.assertTrue(torch.equal(tail, taps[p:]))
+                for actual, ref in zip((*ring, *packed), expected, strict=True):
+                    self.assertTrue(torch.equal(actual.view(torch.uint8), ref.view(torch.uint8)))
+
+    def test_swa_sdpa_to_stream_boundary(self):
+        p, n = prefill.SDPA_LIMIT - 1, 4
+        raw = torch.randn(1, n, 8704, generator=torch.Generator().manual_seed(7)).bfloat16()
+        layer = SimpleNamespace(is_global=False, q_scale=3.87, attn_scale=128**-.5,
+                                qkvg_proj=SimpleNamespace(forward=lambda h: raw),
+                                o_proj=SimpleNamespace(forward=lambda h: h))
+        bank = tuple(torch.zeros(2, WINDOW+STAGE, 128, dtype=torch.bfloat16) for _ in range(2))
+        writes = []
+
+        def write(bank, start, k, v):
+            writes.append((start, k.size(1)))
+            for dst, src in zip(bank, (k, v)):
+                dst[:, torch.arange(start, start+k.size(1)) % WINDOW] = src
+
+        def stream(q, k, v, bank, start):
+            self.assertEqual((start, len(q), k.size(1)), (p+1, n-1, n-1))
+            self.assertTrue(q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+            self.assertEqual(writes, [(p, 1)])
+            self.assertTrue(torch.equal(bank[1][:, p % WINDOW], raw[0, 0, 4352:4608].view(2, 128)))
+            return torch.zeros_like(q)
+
+        cos = torch.ones(1, 1, n, 64)
+        old = tuple(torch.zeros(2, p, 128, dtype=torch.bfloat16) for _ in range(2))
+        with patch.object(prefill, "gather", return_value=old), \
+                patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
+                patch.object(prefill, "stream", side_effect=stream):
+            prefill._attend(layer, bank, raw, p, cos, torch.zeros_like(cos),
+                            prefill._sdpa_blocks(p, p+n, raw.device))
+        self.assertEqual(writes, [(p, 1), (p+1, n-1)])
 
     def test_xhigh_needle(self):
         chat = runner.Chat(runner.MODEL)
