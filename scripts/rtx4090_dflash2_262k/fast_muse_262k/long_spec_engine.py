@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from . import muse_262k_cuda as cuda
 from .layout import (
     DIM, FFN, LAYERS, MAX_POSITION, STAGE, SUPPORTED_M, TAPS, VOCAB, WINDOW,
-    _validate_layout, cache_layout, linear_layout, mask_tensor, native_rows, storage, tree_layout,
+    _validate_layout, arena_bytes, cache_layout, linear_layout, mask_tensor, native_rows, storage, tree_layout,
 )
 from .prefill import SDPA_LIMIT, gather, run_chunk
 
@@ -103,8 +103,8 @@ class MuseGlimmer262KSpecEngine:
         self._depth = alloc(size, dtype=torch.int32)
         # Logits are dead during split-KV. The same arena is reused for every
         # layer, every graph, and all context lengths. RoPE is only [M,64].
-        self._arena = alloc(size * max(VOCAB * 3 // 2, 32 * cuda.SPLITS * cuda.PART),
-                            dtype=torch.float32)
+        arena = arena_bytes(size, cuda.SPLITS, cuda.PART)
+        self._arena = alloc(arena // torch.float32.itemsize, dtype=torch.float32)
         self._logits = self._arena[:size * VOCAB].view(size, VOCAB)
         self._raw = self._arena[size * VOCAB:size * VOCAB * 3 // 2].view(torch.bfloat16).view(size, VOCAB)
         self._ids = alloc(size, dtype=torch.int64)

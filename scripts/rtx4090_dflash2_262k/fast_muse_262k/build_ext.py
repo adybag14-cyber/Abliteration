@@ -88,7 +88,10 @@ def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
         if match:
             save = match[1] == "1"
             rows.add(("merge", 0, save))
+            # A lane reads a single float2 split state. The only other 64-bit
+            # load is the four BF16 gate values.
             if (body.count("STG.E.64") != int(save) or body.count("LDG.E.128") != 4
+                    or body.count("LDG.E.64") != 2
                     or body.count("SHFL.IDX") != 8 or "MUFU.EX2" not in body):
                 raise RuntimeError(f"Unexpected fused attention merge loads, broadcasts or stores in {name}")
         match = re.search(r"attention_(global_q4|swa_ring)_tree_m_b1_kernelILi(\d+)E", name)
@@ -101,23 +104,24 @@ def check_sass(binary: Path, env: dict, *, detailed=False, registers=None):
                         value_matrices=body.count("LDSM.16.MT88.4"),
                         block_barriers=body.count("BAR.SYNC"), fp32_fma=body.count("FFMA"),
                         exp2=body.count("MUFU.EX2"))
-            # Global LDSM.x4 supplies one A fragment per MMA. SWA uses
-            # each load as two B fragments. Count both sides of softmax.
+            # Both two-warp schedules use one LDSM.x4 per A fragment and
+            # transpose the four probability fragments once per tile.
             qk, _, pv = body.partition("MUFU.EX2")
-            per_load = 1 if kind == "global_q4" else 2
-            item.update(qk_mma=qk.count("HMMA."), pv_mma=pv.count("HMMA."))
-            if kind == "global_q4":
-                item.update(probability_transposes=pv.count("MOVM.16.MT88"))
-                if item["probability_transposes"] != 4:
-                    raise RuntimeError(f"Unexpected global tile schedule: {item}")
-            # Global has a publish barrier and a conditional reuse barrier.
-            # In narrow traffic the latter only runs on an archive path.
+            item.update(qk_mma=qk.count("HMMA."), pv_mma=pv.count("HMMA."),
+                        probability_transposes=pv.count("MOVM.16.MT88"))
+            # Two head states and 8 float4 accumulators, only in the epilogue.
+            item.update(partial_stores=body.count("STG."), candidate_z="SR_CTAID.Z" in body)
+            if (not item["candidate_z"] or item["partial_stores"] != 34
+                    or body.count("STG.E.64") != 2 or "STG." in body.rpartition("HMMA.")[0]):
+                raise RuntimeError(f"Unexpected split-KV scheduling or intermediate output: {item}")
+            # Publish plus conditional reuse (every SWA tile after the first,
+            # or a Global tile sharing the second buffer with hybrid history).
             if ((kind, stage) in attention or item["streaming_loads"] < (4 if kind == "global_q4" else 2)
                     or item["tf32_mma"] or not item["exp2"]
-                    or item["block_barriers"] != (2 if kind == "global_q4" else 1)
+                    or item["block_barriers"] != 2 or item["probability_transposes"] != 4
                     or item["key_matrices"] != 16 or item["key_matrices"] != item["value_matrices"]
-                    or qk.count("HMMA.") != per_load * item["key_matrices"]
-                    or pv.count("HMMA.") != per_load * item["value_matrices"]
+                    or item["qk_mma"] != item["key_matrices"]
+                    or item["pv_mma"] != item["value_matrices"]
                     or body.count("HMMA.") != item["bf16_mma"]):
                 raise RuntimeError(f"Unexpected streaming, QK or PV instructions: {item}")
             attention[kind, stage] = item
@@ -219,7 +223,7 @@ def check_resources(binary: Path, env: dict, registers: dict, *, detailed=False)
             raise RuntimeError(f"Register budget exceeded: {name} uses {used} > 64")
     for item in [*variants, packed, packed["wide"], swa, swa["wide"], *softcap]:
         used = int(registers[item["name"]])
-        limit = 80 if item is swa or item is swa["wide"] or item is packed["wide"] else 64
+        limit = 80 if item is swa or item is swa["wide"] else 64
         if item.get("prefetch_w") or item.get("down_split_k") == 2:
             if item["m"] > 16:
                 limit = 80
@@ -333,7 +337,7 @@ assert ext.get_imma_small_n_warps() == 4
 assert ext.get_imma_down_warps() == 0
 assert ext.get_imma_v6_config() == (True, 4, 1)
 assert (ext.NORM_THREADS, ext.RMS_CHAINS) == (512, 128)
-assert ext.GLOBAL_BATCH == 12
+assert (ext.SPLITS, ext.GTILE, ext.SWA_SPLITS, ext.SWA_TILES_PER_SPLIT, ext.SWA_SPAN) == (32, 32, 16, 4, 128)
 assert not torch.cuda.is_initialized()
 print("Max global dynamic shared bytes =", ext.MAX_CARRY_BYTES)
 print("Wide global dynamic shared bytes =", ext.WIDE_GLOBAL_BYTES)

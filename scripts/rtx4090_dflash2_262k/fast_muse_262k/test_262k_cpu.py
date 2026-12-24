@@ -43,8 +43,8 @@ import muse_w4a8_engine as w4
 from fast_muse_262k import build_ext, long_spec_engine as engine, prefill
 from fast_muse_262k import verify_and_bench_262k as runner
 from fast_muse_262k.layout import (
-    DFLASH2_TAPS, DIM, FFN, GIB, LAYERS, NATIVE_M, STAGE, SUPPORTED_M, TAPS, VOCAB, WINDOW,
-    _validate_layout, cache_layout, linear_layout, mask_tensor, native_rows, pack_q4, storage,
+    DFLASH2_TAPS, DIM, FFN, GIB, LAYERS, NATIVE_M, PART, SPLITS, STAGE, SUPPORTED_M, TAPS, VOCAB, WINDOW,
+    _validate_layout, arena_bytes, cache_layout, linear_layout, mask_tensor, native_rows, pack_q4, storage,
     tree_layout, unpack_q4,
 )
 from fast_muse_262k.long_spec_engine import MuseGlimmer262KSpecEngine, cuda
@@ -415,16 +415,17 @@ class Build(unittest.TestCase):
             self.assertGreater(v["streaming_loads"], 0)
             if v["imma_s32"]:
                 self.assertEqual(v["streaming_loads"], 4 if v["prefetch_w"] else 2)
-        for narrow, mma, regs in ((packed, 16, 64), (swa, 32, 80)):
+        for narrow, regs in ((packed, 64), (swa, 80)):
             for stage, kernel in ((16, narrow), (32, narrow["wide"])):
                 self.assertEqual(kernel["max_stage"], stage)
-                self.assertEqual((kernel["qk_mma"], kernel["pv_mma"]), (mma, mma))
+                self.assertEqual((kernel["qk_mma"], kernel["pv_mma"]), (16, 16))
                 self.assertEqual((kernel["bf16_mma"], kernel["tf32_mma"], kernel["block_barriers"]),
-                                 (2 * mma, 0, 2 if narrow is packed else 1))
-                self.assertGreaterEqual(kernel["streaming_loads"], 2)
-                self.assertLessEqual(kernel["registers"], 80 if stage == 32 else regs)
-                if narrow is packed:
-                    self.assertEqual(kernel["probability_transposes"], 4)
+                                 (32, 0, 2))
+                self.assertGreaterEqual(kernel["streaming_loads"], 4 if narrow is packed else 2)
+                self.assertLessEqual(kernel["registers"], regs)
+                self.assertEqual(kernel["probability_transposes"], 4)
+                self.assertTrue(kernel["candidate_z"])
+                self.assertEqual(kernel["partial_stores"], 34)
         self.assertEqual(len(softcap), 2 * len(NATIVE_M))
         usage = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe",
                                          "--dump-resource-usage", binary], text=True)
@@ -436,7 +437,10 @@ class Build(unittest.TestCase):
             self.assertLessEqual(shared[variant["name"]], 24 * 1024)
         STATS["softcap_max_shared_bytes"] = max(shared[v["name"]] for v in softcap)
         STATS["softcap_max_registers"] = max(v["registers"] for v in softcap)
-        self.assertEqual((cuda.SPLITS, cuda.PART, cuda.STRIDE, cuda.STAGE), (128, 132, 2080, 32))
+        self.assertEqual((cuda.SPLITS, cuda.PART, cuda.STRIDE, cuda.STAGE), (32, 132, 2080, 32))
+        self.assertEqual((SPLITS, PART), (cuda.SPLITS, cuda.PART))
+        self.assertEqual((cuda.SWA_SPLITS, cuda.SWA_TILES_PER_SPLIT, cuda.SWA_SPAN), (16, 4, 128))
+        self.assertEqual(cuda.SWA_SPLITS * cuda.SWA_SPAN, WINDOW)
         STATS["binary_sha256"] = sha(binary)
         STATS["kernel_count"] = report["kernels"]
 
@@ -774,7 +778,7 @@ def tile_slots(p, path, packed, window=None):
     return torch.where(live, mapped, stage + path[-1]).view(-1, width), live.view(-1, width)
 
 
-def tiled_cpu(q, k, v, p, path, packed, window=None):
+def tiled_cpu(q, k, v, p, path, packed, window=None, *, with_partials=False):
     """CPU arithmetic model, including BF16 PV operands and FP32 split updates.
 
     CPU matmul and exp2 approximate HMMA and MUFU. Identical tile membership
@@ -782,35 +786,36 @@ def tiled_cpu(q, k, v, p, path, packed, window=None):
     """
     slots, live = tile_slots(p, path, packed, window)
     num_tiles, width = slots.shape
-    query = q.float()
+    def swizzle(x):
+        return x.unflatten(-1, (8, 4, 2, 2)).transpose(-3, -2).reshape_as(x)
+
+    query = swizzle(q.float())
     if packed:
-        def swizzle(x):
-            return x.unflatten(-1, (8, 4, 2, 2)).transpose(-3, -2).reshape_as(x)
-        query = swizzle(query)
-    splits = cuda.SPLITS if packed else WINDOW // width
-    n = min(num_tiles, splits)
+        n = min(num_tiles, cuda.SPLITS)
+        stripes = (slice(i, i + n) for i in range(0, num_tiles, n))
+    else:
+        # Each row of the batched matmul represents a split. Advance all
+        # splits by one physical sub-tile at a time, including a short tail.
+        tiles = cuda.SWA_TILES_PER_SPLIT
+        n = (num_tiles + tiles - 1) // tiles
+        stripes = (slice(i, None, tiles) for i in range(min(tiles, num_tiles)))
     top = torch.full((n, len(q)), -torch.inf)
     mass = torch.zeros_like(top)
     num = torch.zeros(n, len(q), 128)
     scale = 1.4426950408889634 / 128**.5
-    for start in range(0, num_tiles, splits):
-        rows = slots[start:start+splits]
+    for stripe in stripes:
+        rows = slots[stripe]
         r = len(rows)
         keys, values = (x.index_select(0, rows.flatten()).float().view(r, width, 128) for x in (k, v))
-        if packed:
-            keys = swizzle(keys)
-        s = (query @ keys.transpose(-2, -1)).masked_fill(~live[start:start+r, None], -torch.inf)
+        s = (query @ swizzle(keys).transpose(-2, -1)).masked_fill(~live[stripe, None], -torch.inf)
         hi = torch.maximum(top[:r], s.amax(-1))
         alpha = torch.exp2((top[:r]-hi)*scale)
         weight = torch.exp2((s-hi[..., None])*scale)
-        if packed:
-            # Lanes 4*g+c own tokens g, g+8, g+16, g+24. XOR 16, 8, 4
-            # reduces the eight g values independently for each head pair.
-            x, y, z, w = weight.unflatten(-1, (4, 8)).unbind(-2)
-            groups = (x + y) + (z + w)
-            lanes = groups[..., :4] + groups[..., 4:]
-        else:
-            lanes = weight.unflatten(-1, (width//8, 4, 2)).sum(-1).sum(-2)
+        # Lanes 4*g+c own tokens g, g+8, g+16, g+24. XOR 16, 8, 4
+        # reduces the eight g values independently for each head pair.
+        x, y, z, w = weight.unflatten(-1, (4, 8)).unbind(-2)
+        groups = (x + y) + (z + w)
+        lanes = groups[..., :4] + groups[..., 4:]
         subtotal = (lanes[..., 0] + lanes[..., 2]) + (lanes[..., 1] + lanes[..., 3])
         mass[:r] = mass[:r]*alpha + subtotal
         num[:r] *= alpha[..., None]
@@ -826,7 +831,8 @@ def tiled_cpu(q, k, v, p, path, packed, window=None):
             part = x[start:start+4]
             warps[:len(part)] += part
         return (warps[0] + warps[2]) + (warps[1] + warps[3])
-    return (merge(num*w[..., None]) * merge(mass*w).reciprocal()[:, None]).bfloat16()
+    result = (merge(num*w[..., None]) * merge(mass*w).reciprocal()[:, None]).bfloat16()
+    return (result, z, mass, num) if with_partials else result
 
 
 def center4(words):
@@ -1036,7 +1042,7 @@ class Algebra(unittest.TestCase):
             results[str(p)] = error
         STATS["cpu_global_long_sdpa_max_abs_diff"] = results
 
-    def check_global_fragments(self, q, k, v):
+    def check_attention_fragments(self, q, k, v):
         """Reconstruct the two eight-head warps, including LDSM and MOVM."""
         lane = torch.arange(32)
         g, c = lane >> 2, lane & 3
@@ -1088,52 +1094,15 @@ class Algebra(unittest.TestCase):
             self.assertTrue(torch.equal(actual[h:h+8], prob.float().T @ v.float()))
 
     def test_bf16_m16n8k16_fragments(self):
-        """Check global K @ Q^T, V^T @ P and SWA Q @ K^T, P @ V."""
+        """Global and SWA share K @ Q^T and V^T @ P with two eight-head warps."""
         rng = torch.Generator().manual_seed(16816)
-        lane = torch.arange(32)
-        g, c = lane >> 2, lane & 3
         # Exact, small integer products make an operand permutation detectable.
         q = torch.randint(-2, 3, (16, 128), generator=rng).bfloat16()
         k = torch.randint(-2, 3, (32, 128), generator=rng).bfloat16()
         v = torch.randint(-2, 3, (32, 128), generator=rng).bfloat16()
-        self.check_global_fragments(q, k, v)
-        # SWA retains all 16 heads in one warp.
-        width = 32
-        scores = torch.zeros(16, width)
-        for j in range(0, 128, 16):
-            a = torch.full((16, 16), torch.nan)
-            b = torch.full((width, 16), torch.nan)
-            keys = k[:width, j:j+16]
-            for half in (0, 8):
-                for pair in (0, 1):
-                    col = 2*c + half + pair
-                    for row in (g, g+8):
-                        a[row, col] = q[row, j+col].float()
-                    for row in range(0, width, 8):
-                        b[row+g, col] = keys[row+g, col].float()
-            scores += a @ b.T
-        self.assertTrue(torch.equal(scores, q.float() @ k[:width].float().T))
-        prob = (scores / 1024 + .5).bfloat16()
-        actual = torch.full((16, 128), torch.nan)
-        for j in range(0, 128, 16):
-            d = torch.zeros(16, 16)
-            for t in range(0, width, 16):
-                a, b = (torch.full_like(d, torch.nan) for _ in range(2))
-                for half in (0, 8):
-                    for pair in (0, 1):
-                        col = 2*c + half + pair
-                        for row in (g, g+8):
-                            a[row, col] = prob[row, t+col].float()
-                            b[col, row] = v[t+col, j+row].float()
-                d += a @ b
-            for row in (g, g+8):
-                for half in (0, 8):
-                    col = 2*c + half
-                    actual[row, j+col] = d[row, col]
-                    actual[row, j+col+1] = d[row, col+1]
-        self.assertTrue(torch.equal(actual, prob.float() @ v[:width].float()))
+        self.check_attention_fragments(q, k, v)
         STATS["bf16_fragment_layout"] = dict(lanes=32, heads=16, widths=[cuda.GTILE, 32],
-                                              global_heads_per_warp=8, exact=True)
+                                              global_heads_per_warp=8, swa_heads_per_warp=8, exact=True)
 
     def test_split_order_after_commit(self):
         """Compare each physical slot with the canonical M=1 order after committing ancestors."""
@@ -1148,8 +1117,8 @@ class Algebra(unittest.TestCase):
                 for i, mask in enumerate(bits):
                     path = sorted((j for j in range(m) if mask >> j & 1), key=depths.__getitem__)
                     self.assertEqual(path[-1], i)
-                    for p in (0, 1, 15, 16, 31, 32, 127, 2032, 2041, 2047, 2048, 2049,
-                              2200, 4093, 4096, 8187, 8192, 262144, 524288, 1048560):
+                    for p in (0, 1, 15, 16, 31, 32, 127, 128, 1023, 2032, 2041, 2047, 2048, 2049,
+                              2200, 4093, 4095, 4096, 8187, 8192, 13500, 262112, 262144, 524288, 1048560):
                         end = p + len(path)
                         # Only the last tile and its predecessor may include staged rows
                         # in global attention. Check their split IDs even at the model limit.
@@ -1180,7 +1149,7 @@ class Algebra(unittest.TestCase):
         rng = random.Random(41204)
         query = torch.randn(STAGE, 16, 128, generator=gen).bfloat16()
         counts = {}
-        differences = 0
+        differences = partial_elements = 0
         for p, window in ((WINDOW-3, None), (4093, 8192), (8187, 8192), (12317, 8192), (253, 0)):
             packed = window is not None
             data = torch.randn(2, p + STAGE, 128, generator=gen).bfloat16()
@@ -1209,7 +1178,7 @@ class Algebra(unittest.TestCase):
             for m in SUPPORTED_M:
                 order = [m-1, *rng.sample(range(m-1), m-1)]
                 if m > 16:
-                    # The root in the second pass parents slot zero in the first.
+                    # The root in the last z group parents slot zero in the first.
                     order.remove(0)
                     order.insert(1, 0)
                 parents = [-1]*m
@@ -1218,7 +1187,8 @@ class Algebra(unittest.TestCase):
                 for masks, depths in (linear_layout(m), tree_layout(parents)):
                     for i, bits in enumerate(masks):
                         path = sorted((j for j in range(m) if bits >> j & 1), key=depths.__getitem__)
-                        y = tiled_cpu(query[i], *physical, p, path, packed, window)
+                        y, *parts = tiled_cpu(query[i], *physical, p, path, packed, window,
+                                              with_partials=True)
                         if packed:
                             accepted = raw[:, path].clone()
                             first_q4 = max(0, window - p)
@@ -1232,97 +1202,19 @@ class Algebra(unittest.TestCase):
                             for d, slot in enumerate(path[:-1]):
                                 serial[:, (p+d) % WINDOW] = physical[:, stage+slot]
                             serial[:, stage] = physical[:, stage+i]
-                        ref = tiled_cpu(query[i], *serial, p+depths[i], [0], packed)
+                        ref, *expected = tiled_cpu(query[i], *serial, p+depths[i], [0], packed,
+                                                   with_partials=True)
+                        for actual, want in zip(parts, expected, strict=True):
+                            self.assertTrue(torch.equal(actual.view(torch.int32), want.view(torch.int32)),
+                                            (p, window, m, path, actual.shape))
+                            partial_elements += actual.numel()
                         self.assertTrue(torch.isfinite(y).all())
                         differences += torch.count_nonzero(y.view(torch.int16) != ref.view(torch.int16)).item()
                         self.assertEqual(differences, 0, (p, window, m, path))
                         counts[key] += y.numel()
         STATS["cpu_bf16_vs_serial"] = dict(m=list(SUPPORTED_M), elements=counts,
                                           layouts=["linear", "tree"], bit_mismatches=differences)
-
-    def test_wide_split_schedule(self):
-        """Follow the CTA's shared rows, pass order and FP32 split-output lifetime."""
-        source = (HERE / "muse_262k_cuda.cu").read_text()
-        for kind, splits in (("global_q4", "SPLITS"), ("swa_ring", "SWA_SPLITS")):
-            launch = f"attention_{kind}_tree_m_b1_kernel<STAGE><<<dim3({splits}, 2),"
-            self.assertIn(launch, source)
-        self.assertNotIn("blockIdx.z", source[source.index("struct Tile {"):source.index("struct Best {")])
-        stride = cuda.SPLITS * cuda.GTILE
-        batch = cuda.GLOBAL_BATCH
-        prefixes = (0, 31, 256, 1024, 2047, 4096, 8187, 8192, 12317, 262144, 524288)
-        reads = rows = resumes = 0
-        for m in range(17, STAGE + 1):
-            width = native_rows(m)
-            for p, window in product(prefixes, (0, 8192)):
-                # Include padded, isolated queries in the launch. Reversed
-                # chains force the root into the higher query group.
-                depths = [*reversed(range(m)), *([0] * (width - m))]
-                seen = []
-                for s in range(cuda.SPLITS):
-                    start = s * 32
-                    if start >= p + width:
-                        continue
-                    proposals = s in {p//32 % cuda.SPLITS, (p+width-1)//32 % cuda.SPLITS}
-                    limit = 3 if not proposals else 1 if window and p+width-1 > window else 2
-                    groups = (width - 1)//batch + 1
-                    direction, group = -1, groups - 1
-                    # State is the next absolute tile index. A resumed pass must
-                    # see every previous stripe exactly once, in ascending order.
-                    partial, resident, base = {}, {}, start
-                    while base < p + width:
-                        left = (p + width - base + stride - 1)//stride
-                        count = min(3, left) - int(limit < left <= 3)
-                        final = count == left
-                        self.assertTrue(1 <= count <= (limit if final else 3))
-                        tiles = [base+j*stride for j in range(count)]
-                        seen.extend(t for t in tiles if t < p)
-                        for turn in range(groups):
-                            if turn:
-                                group += direction
-                            self.assertTrue(0 <= group < groups)
-                            for cand in range(group*batch, min(width, (group+1)*batch)):
-                                last = p + depths[cand]
-                                if start > last:
-                                    continue
-                                if base == start:
-                                    state = start
-                                elif turn:
-                                    state = partial.pop(cand)
-                                    resumes += 1
-                                else:
-                                    state = resident.pop(cand)
-                                for t in tiles:
-                                    if t <= last:
-                                        self.assertEqual(state, t)
-                                        state += stride
-                                if final:
-                                    self.assertEqual(state, start + ((last-start)//stride + 1)*stride)
-                                    rows += 1
-                                elif turn < groups - 1:
-                                    partial[cand] = state
-                                else:
-                                    resident[cand] = state
-                        direction *= -1
-                        base += count * stride
-                    self.assertFalse(partial or resident)
-                self.assertEqual(sorted(seen), list(range(0, p, 32)))
-                reads += len(seen)
-                # Both query passes see the same ring tile. Validate the
-                # physical ring loader and candidate coverage separately.
-                ring_tiles = min(WINDOW//32, (p+width+31)//32)
-                loaders = [i for t in range(512) for i in range(t, 32*16, 512)]
-                self.assertEqual(sorted(loaders), list(range(32*16)))
-                self.assertEqual(sorted(c for w in range(16) for c in range(w, width, 16)),
-                                 list(range(width)))
-                for d in depths:
-                    active = min(cuda.SPLITS, (p+d+32)//32)
-                    self.assertEqual(active, len(range(0, min(p+d+1, stride), 32)))
-                    swa = (min(p+d+1, WINDOW)+31)//32
-                    self.assertEqual(swa, min(WINDOW//32, (p+d+32)//32))
-                    self.assertLessEqual(swa, ring_tiles)
-        self.assertGreater(resumes, 0)
-        STATS["wide_schedule"] = dict(prefixes=prefixes, windows=[0, 8192], physical_global_tiles=reads,
-                                      split_rows=rows, partial_resumes=resumes, duplicate_kv_tiles=0, grid_z=1)
+        STATS["cpu_partial_vs_serial"] = dict(fp32_elements=partial_elements, bit_mismatches=0)
 
     def test_global_pair_order(self):
         # Match the two 128-bit loads, B4 staging writes and Q4 byte_perm.
@@ -1935,8 +1827,11 @@ class Controller(unittest.TestCase):
             self.assertEqual(default["kv_bytes"], five["kv_bytes"])
             for key in ("scratch_bytes", "persistent_bytes"):
                 self.assertEqual(five[key] - default[key], 2 * 2 * native_rows(m) * DIM)
-        self.assertEqual(storage(262144)["scratch_bytes"], 74640068 - 32 * 4096 * 2)
-        self.assertEqual(storage(262144, rows=16)["scratch_bytes"], 37320036 - 16 * 4096 * 2)
+        self.assertEqual((arena_bytes(32, 128), arena_bytes(32)), (69_206_016, 38_793_216))
+        self.assertEqual(storage(262144)["scratch_bytes"], 43_965_124)
+        self.assertEqual(storage(262144, rows=16)["scratch_bytes"], 21_982_564)
+        STATS["arena_bytes"] = dict(m16=arena_bytes(16), m32=arena_bytes(32),
+                                     saved_m32=arena_bytes(32, 128) - arena_bytes(32))
         STATS["dflash2_scratch_bytes"] = storage(262144, num_taps=5)["scratch_bytes"]
 
     def test_ids_only_and_trusted_commit(self):
@@ -2266,6 +2161,9 @@ class Controller(unittest.TestCase):
             self.assertEqual((spec.temperature, spec.top_p, spec.top_k, spec.seed), (0., 1., 0, 0))
             self.assertEqual((spec._sample_state.shape, spec._sample_state.dtype), ((8,), torch.int32))
             self.assertEqual(spec.kv_bytes, storage(cap)["kv_bytes"])
+            self.assertEqual(spec._arena.nbytes, size * VOCAB * 6)
+            self.assertEqual(spec._arena.nbytes, arena_bytes(size))
+            self.assertGreaterEqual(spec._arena.numel(), size * 32 * cuda.SPLITS * cuda.PART)
             self.assertEqual(spec.scratch_bytes, storage(cap, rows=size)["scratch_bytes"])
             self.assertEqual((spec.bf16_window, spec.q4_cap), (0, cap))
             self.assertEqual(spec._kv[3][0].shape, (2, STAGE, 128))
@@ -2528,7 +2426,7 @@ using std::min;
 using std::max;
 #define CUDART_INF_F INFINITY
 #define EXPORT extern "C" __declspec(dllexport)
-struct Index { int x, y; } blockIdx, threadIdx, blockDim;
+struct Index { int x, y, z; } blockIdx, threadIdx, blockDim;
 int site, group;
 float* totals;
 float* inputs;
@@ -2559,7 +2457,6 @@ float rsqrtf(float a) { return float(1.0/std::sqrt(double(a))); }
     cpp += section("using bf =", "void embed(cudaStream_t,")
     cpp += section("template<int K>\n__device__ __forceinline__ Quant row_at",
                    "template<int M>\n__global__ __launch_bounds__(1024) void swiglu")
-    cpp += section("constexpr int SWA_SPLITS", "static_assert(GTILE")
     cpp += section("__device__ __forceinline__ B4 merge_head", "cudaError_t attend(cudaStream_t s,")
     cpp += "float __fmul_rn(float a, float b) { return a*b; }\n"
     cpp += section("struct Encoded4 {", "\nvoid qkv(cudaStream_t s,")
@@ -2615,9 +2512,10 @@ EXPORT void attention(void** t, int row, int pitch, int stride, int last, bool s
             if (save) merge_gated_quant_kernel<true>((float*)t[5], stride, att, pitch, (bf*)t[6]);
             else merge_gated_quant_kernel<false>((float*)t[5], stride, att, pitch, nullptr);
         }
-    // Independent v5.1 reference. Keep one accumulator per old warp and
-    // materialize BF16 before the separate sigmoid multiply.
-    int nt = min(stride, (last + 32)/32);
+    // Count physical bands independently, then use the original four
+    // accumulation chains and round to BF16 before the sigmoid multiply.
+    int nt = 0;
+    while (nt < stride && nt * (stride == 16 ? 128 : 32) <= last) ++nt;
     for (int h = 0; h < 32; ++h) {
         const float* p = (float*)t[5] + (row*32 + h)*stride*PART;
         float high = -INFINITY;
@@ -2700,24 +2598,83 @@ EXPORT void down(void** t, int m, int n) {
         case 32: split<32>(t,n); break;
     }
 }
-template<int MaxStage>
-void visit(int split, int warp, int p, int m, Attention att, int* hits) {
 """
-    cpp += section("// For a short prefix", "stage_nodes(tile, att, p, m, split);")
-    cpp += section("for (int candidate = warp; candidate < m; candidate += step)",
-                   "int h = candidate * 32 + bank * 16;")
+    # Run the actual CTA loops with one CPU thread per warp. Trace the tile
+    # operations instead of issuing LDSM/HMMA or allocating a full KV bank.
+    cpp += section("template<bool Global>\n__device__ __forceinline__ int split_of",
+                   "template<bool Global, int MaxStage>\n__device__ __forceinline__ void stage_nodes")
+    cpp += section("struct Normalizer {", "// Each head pair")
     cpp += r"""
-        ++hits[candidate*SWA_SPLITS+split];
-    }
+template<bool Global, int MaxStage> struct Tile {};
+template<int MaxStage> Tile<true, MaxStage>& global_storage() {
+    static Tile<true, MaxStage> tile;
+    return tile;
 }
-EXPORT void schedule(int p, int m, const int* depths, int* hits) {
+int staged, reads, start, step, position, width, head;
+bool valid;
+template<class T> void stage_nodes(T&, Attention, int, int, int, int) { ++staged; }
+template<bool Global, int S>
+void read_tile(Tile<Global,S>&, Cache kv, int base, int p, int buf) {
+    bool history = staged && kv.window && width > 1 && p + width - 1 > kv.window;
+    int want = Global && !history ? 32 * (reads & 1) : 0;
+    valid &= base == start + reads * step && buf == want;
+    ++reads;
+}
+template<class T>
+void consume_tile(T&, const bf*, int remaining, int candidate, int, int,
+                  Normalizer& norm, float4*) {
+    valid &= candidate < width && position - remaining == start + int(norm.mass[0]) * step;
+    ++norm.mass[0];
+}
+template<int Splits>
+void store_partial(float* hits, int h, const Normalizer& norm, const float4*) {
+    if (h != head || h >= width * 32 || !norm.mass[0]) { valid = false; return; }
+    float& count = hits[(h / 8) * Splits + blockIdx.x];
+    valid &= count == 0;
+    count = norm.mass[0];
+}
+"""
+    cpp += section("__device__ __forceinline__ int attention_candidate()", "// One warp per head.").replace(
+        "__launch_bounds__(1024)", "").replace("__maxnreg__(80)", "").replace("__restrict__", "")
+    cpp += r"""
+EXPORT int schedule(int p, int m, int window, const int* depths, float* hits) {
+    bool global = window >= 0;
+    auto launch = attention_launch(global, m);
+    blockDim.x = launch.threads;
     Attention att{};
+    static bf q[STAGE*Q];
+    att.q = q;
+    att.path.pos = &p;
     att.path.depth = depths;
-    for (int split=0; split<SWA_SPLITS; ++split)
-        for (int warp=0; warp<(m>16 ? 16 : max(4,m)); ++warp) {
-            if (m>16) visit<STAGE>(split, warp, p, m, att, hits);
-            else visit<CANDIDATES>(split, warp, p, m, att, hits);
-        }
+    att.kv.cap = 1048576;
+    att.kv.window = max(window, 0);
+    position = p;
+    width = m;
+    valid = true;
+    step = global ? 1024 : 32;
+    int span = global ? 32 : 128, splits = global ? 32 : 16;
+    for (blockIdx.x=0; blockIdx.x<splits; ++blockIdx.x) {
+        start = blockIdx.x * span;
+        int limit = global ? p + m : min(p + m, start + span);
+        int tiles = max(0, (limit - start + step - 1) / step);
+        bool proposals = blockIdx.x == p/span%splits || blockIdx.x == (p+m-1)/span%splits;
+        for (blockIdx.z=0; blockIdx.z<launch.groups; ++blockIdx.z)
+            for (blockIdx.y=0; blockIdx.y<2; ++blockIdx.y)
+                for (threadIdx.x=0; threadIdx.x<blockDim.x; threadIdx.x+=32) {
+                    staged = reads = 0;
+                    head = blockIdx.z*(blockDim.x/64)*32 + (threadIdx.x/64)*32
+                         + blockIdx.y*16 + (threadIdx.x/32%2)*8;
+                    if (global) {
+                        if (m > 16) attention_global_q4_tree_m_b1_kernel<32>(att, m, hits);
+                        else attention_global_q4_tree_m_b1_kernel<16>(att, m, hits);
+                    } else {
+                        if (m > 16) attention_swa_ring_tree_m_b1_kernel<32>(att, m, hits);
+                        else attention_swa_ring_tree_m_b1_kernel<16>(att, m, hits);
+                    }
+                    valid &= reads == tiles && staged == int(proposals);
+                }
+    }
+    return valid ? launch.groups * 10000 + launch.threads : -1;
 }
 """
     return host_dll(cpp)
@@ -2732,7 +2689,8 @@ class VerifierV6(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.lib = cls.enterClassContext(host_v6())
-        for name in ("norms", "attention", "weights", "down", "schedule", "copy_gate"):
+        cls.lib.schedule.restype = ctypes.c_int
+        for name in ("norms", "attention", "weights", "down", "copy_gate"):
             getattr(cls.lib, name).restype = None
 
     def setUp(self):
@@ -2825,11 +2783,12 @@ class VerifierV6(unittest.TestCase):
             self.lib.copy_gate(ctypes.c_void_p(raw.data_ptr()), ctypes.c_void_p(dst.data_ptr()), pitch)
             self.same(dst[:, :4096], dense)
             self.assertTrue(dst[:, 4096:].isnan().all())
-        cases = [(64, 0), (64, 31), (64, 32), (64, 512), (64, 543), (64, 1023),
-                 (64, 1024), (64, 2046), (64, 2048), (128, 512), (128, 4094), (128, 262145)]
+        cases = [(stride, last) for stride in (16, 32)
+                 for last in (0, 31, 32, 127, 128, 512, 543, 991, 992, 1023, 1024, 1919,
+                              1920, 2046, 2047, 2048, 2049, 4094, 13500, 262145)]
         for stride, last in cases:
             row = min(last, 31 if last == 543 else 2)
-            n = min(stride, last // 32 + 1)
+            n = min(stride, last // (cuda.SWA_SPAN if stride == cuda.SWA_SPLITS else cuda.GTILE) + 1)
             parts = torch.full((row+1, 32, stride, 132), torch.nan)
             active = parts[row, :, :n]
             active.normal_(generator=self.gen)
@@ -2850,22 +2809,51 @@ class VerifierV6(unittest.TestCase):
                 self.check_quant(out, row, gated)
         self.same(raw, frozen)
         STATS["v6_merge"] = dict(elements=self.elements, bit_mismatches=0, cases=len(cases),
-                                 strides=[4096, 8704], swa_splits_p512=17)
+                                 strides=[4096, 8704], swa_splits_p512=512 // cuda.SWA_SPAN + 1)
+
+    def check_schedule(self, p, m, window, depths):
+        packed = window >= 0
+        splits = cuda.SPLITS if packed else cuda.SWA_SPLITS
+        hits = torch.zeros(m, 4, splits)
+        shape = self.lib.schedule(p, m, window, ctypes.c_void_p(depths.data_ptr()),
+                                  ctypes.c_void_p(hits.data_ptr()))
+        if packed:
+            groups = 2 if m >= 8 else 1
+            threads = 1024 if m > 16 else max(256, 64 * ((m+groups-1)//groups))
+            start = torch.arange(splits) * 32
+            expected = ((p + depths[:, None] - start) // 1024 + 1).clamp_min(0)
+        else:
+            groups = 4 if m > 8 else 1
+            threads = max(128, 64 * ((m+groups-1)//groups))
+            start = torch.arange(splits) * 128
+            expected = ((p + depths[:, None] - start) // 32 + 1).clamp(0, 4)
+        self.assertEqual(divmod(shape, 10000), (groups, threads), (p, m, window))
+        self.assertTrue(torch.equal(hits, expected[:, None].expand_as(hits)), (p, m, window))
+        return groups, threads
 
     def test_swa_short_schedule(self):
-        splits = torch.arange(WINDOW//32)
-        positions = [*range(WINDOW + 1), 4095, 4096, 262144, 524288, 1048576]
+        positions = [*range(WINDOW + 2), 4095, 4096, 13500, 262112, 262144, 524288, 1048576]
         for m in NATIVE_M:
-            # Arbitrary slot order. At M=32 include an ancestor in the
-            # opposite CTA for every candidate in the first 16 slots.
-            depth = torch.arange(m-1, -1, -1, dtype=torch.int32)
-            hits = torch.empty(m, len(splits), dtype=torch.int32)
+            depths = torch.arange(m-1, -1, -1, dtype=torch.int32)
             for p in positions:
-                hits.zero_()
-                self.lib.schedule(p, m, ctypes.c_void_p(depth.data_ptr()), ctypes.c_void_p(hits.data_ptr()))
-                expected = splits * 32 <= p + depth[:, None]
-                self.assertTrue(torch.equal(hits, expected.int()), (p, m))
+                self.check_schedule(p, m, -1, depths)
         STATS["v6_swa"] = dict(positions=len(positions), native_m=NATIVE_M, missing_or_duplicate=0)
+
+    def test_wide_split_schedule(self):
+        """Check tile order, ping-pong buffers and one final write per warp and split."""
+        prefixes = (0, 31, 127, 128, 256, 1023, 1024, 2047, 2048, 2049, 4095, 4096,
+                    8187, 8192, 12317, 13500, 65536, 131072, 262112, 262144, 524288)
+        shapes = {}
+        for m in SUPPORTED_M:
+            width = native_rows(m)
+            # Reverse chains include cross-group ancestry and padded isolated rows.
+            depths = torch.zeros(width, dtype=torch.int32)
+            depths[:m] = torch.arange(m-1, -1, -1)
+            for p, window in product(prefixes, (-1, 0, 8192)):
+                shape = self.check_schedule(p, width, window, depths)
+                shapes.setdefault("swa" if window < 0 else "global", {})[width] = shape
+        STATS["wide_schedule"] = dict(prefixes=prefixes, windows=[0, 8192],
+                                      groups_threads=shapes, missing_or_duplicate=0)
 
     def test_weight_order_and_split_down(self):
         # Feed the actual lookahead schedule to the lane-table reconstruction,

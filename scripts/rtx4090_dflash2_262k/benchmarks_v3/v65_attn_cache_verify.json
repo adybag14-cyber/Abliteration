@@ -1,0 +1,88 @@
+{
+  "version": "v6.5",
+  "ctx_scaling": {
+    "128": {
+      "swa_39l_ms": 0.94,
+      "glb_13l_ms": 0.34,
+      "verify_m32_ms": 23.14,
+      "verify_m16_ms": 24.06,
+      "mega_m32_ms": 27.53
+    },
+    "2048": {
+      "swa_39l_ms": 0.93,
+      "glb_13l_ms": 0.54,
+      "verify_m32_ms": 23.88,
+      "verify_m16_ms": 24.05,
+      "mega_m32_ms": 28.75
+    },
+    "8192": {
+      "swa_39l_ms": 0.97,
+      "glb_13l_ms": 0.67,
+      "verify_m32_ms": 24.42,
+      "verify_m16_ms": 23.82,
+      "mega_m32_ms": 28.38
+    },
+    "16384": {
+      "swa_39l_ms": 0.99,
+      "glb_13l_ms": 1.87,
+      "verify_m32_ms": 25.02,
+      "verify_m16_ms": 23.89,
+      "mega_m32_ms": 28.93
+    },
+    "24576": {
+      "swa_39l_ms": 0.92,
+      "glb_13l_ms": 1.36,
+      "verify_m32_ms": 25.33,
+      "verify_m16_ms": 24.31,
+      "mega_m32_ms": 30.15
+    },
+    "65536": {
+      "swa_39l_ms": 0.93,
+      "glb_13l_ms": 3.56,
+      "verify_m32_ms": 27.58,
+      "verify_m16_ms": 26.01,
+      "mega_m32_ms": 31.42
+    },
+    "131072": {
+      "swa_39l_ms": 0.93,
+      "glb_13l_ms": 7.69,
+      "verify_m32_ms": 31.63,
+      "verify_m16_ms": 28.56,
+      "mega_m32_ms": 36.03
+    }
+  },
+  "gpu_parity_m1_vs_m32": {
+    "ctx128": {
+      "exact": true,
+      "len": 64,
+      "mega_tok_s": 285.2,
+      "emit": 7.88
+    },
+    "ctx2048_wrap": {
+      "exact": true,
+      "len": 64,
+      "mega_tok_s": 307.8,
+      "emit": 9.0
+    },
+    "ctx16384": {
+      "exact": true,
+      "len": 64,
+      "mega_tok_s": 265.3,
+      "emit": 7.88
+    }
+  },
+  "proactive_static_prefix": {
+    "dir_a_ttft_ms": 3039.31,
+    "dir_b_first_switch_ttft_ms": 155.33,
+    "dir_b_mode": "ram",
+    "dir_b_hit_tokens": 13060,
+    "dir_b_total_tokens": 13217,
+    "dir_b_exact": true
+  },
+  "long_175k": {
+    "tokens": 174961,
+    "ttft_s": 90.19,
+    "decode_tok_s": 169.1,
+    "needle_pass": true
+  }
+}

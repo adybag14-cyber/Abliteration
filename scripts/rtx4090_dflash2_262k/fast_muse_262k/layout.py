@@ -9,6 +9,7 @@ TAPS = (17, 34, 51)
 DFLASH2_TAPS = (0, 12, 24, 36, 48)
 LAYERS = 52
 STAGE = 32
+SPLITS, PART = 32, 132  # Global has the largest attention workspace.
 KV_HEADS = 2  # checkpoint num_key_value_heads, 16 query heads per KV head
 MAX_POSITION = 1048576
 NATIVE_M = (1, 2, 4, 6, 8, 12, 16, 24, 32)
@@ -39,6 +40,11 @@ def cache_layout(max_seq_len, bf16_window: int = 0):
     return (ring, ring), (prefix, prefix, codes, meta, codes, meta)
 
 
+def arena_bytes(rows, splits=SPLITS, part=PART):
+    """FP32 logits and BF16 head output share storage with split-KV partials."""
+    return rows * max(VOCAB * 6, 32 * splits * part * 4)
+
+
 def storage(max_seq_len, rows=STAGE, num_taps=len(TAPS), bf16_window: int = 0):
     """Live tensor payload. Excludes allocator rounding, graphs, driver and transient memory."""
     from math import prod
@@ -57,7 +63,7 @@ def storage(max_seq_len, rows=STAGE, num_taps=len(TAPS), bf16_window: int = 0):
     matrix_elements = 2 * VOCAB * DIM + LAYERS * DIM * (8704 + 4096 + 3 * FFN)
     model = matrix_elements // 256 * 132 + 4 * (64 + (1 + 4 * LAYERS) * DIM)
     r = native_rows(rows)
-    arena = r * max(VOCAB * 6, 32 * 128 * 132 * 4)
+    arena = arena_bytes(r)
     # Per row: token, mask, padding mask, depth, ID, BF16 work and quantization.
     # Only Q needs separate storage. The output gate is a view into QKVG.
     scratch = (arena + 4 + r * (8 + 3 * 4 + 8 + 2 * ((1 + num_taps) * DIM + 2 * FFN + 4096)
