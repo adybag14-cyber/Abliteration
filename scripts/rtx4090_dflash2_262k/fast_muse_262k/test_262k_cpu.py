@@ -47,7 +47,7 @@ from fast_muse_262k.layout import (
     tree_layout, unpack_q4,
 )
 from fast_muse_262k.long_spec_engine import MuseGlimmer262KSpecEngine, cuda
-from muse_w4a8_engine import fractional_q4_qdq, rms_norm_fp32
+from muse_w4a8_engine import fractional_q4_qdq, rms_norm_fp32, rotate_half_rope
 
 STATS = {}
 
@@ -98,8 +98,77 @@ def run_interpreter():
 
     with patch.object(InterpreterBuilder, "create_dot", bf16_dot), \
             patch.object(InterpreterBuilder, "create_fp_trunc", bf16_trunc):
+        check_fused_epilogues()
         check_streaming_attention()
-        check_nonuniform_suffix()
+        for start, cut in ((0, 0), (0, 1), (499, 500), (1023, 1024), (2047, 2048), (4096, 4099)):
+            check_nonuniform_suffix(start, cut)
+        check_suffix_prefill(4, (0, 1, 3), window=0)
+        assert not torch.cuda.is_initialized()
+
+
+def check_fused_epilogues():
+    """Run the production wrappers, including the actual launch grids, on CPU."""
+    gen = torch.Generator().manual_seed(6301)
+    n = 6
+    scales = torch.tensor([0., 1e-6, 1e-4, .01, 1., 8.]).view(1, n, 1)
+    ulps = {}
+
+    def rows(width):
+        return (torch.randn(1, n, width, generator=gen) * scales).bfloat16()
+
+    def ordered(x):
+        bits = x.view(torch.int16).int()
+        return torch.where(bits < 0, -32768 - bits, bits)
+
+    def check(name, got, want):
+        assert got.shape == want.shape and got.is_contiguous(), name
+        assert got.dtype == want.dtype == torch.bfloat16 and torch.isfinite(got).all(), name
+        ulps[name] = int((ordered(got) - ordered(want)).abs().max())
+        assert ulps[name] <= 1, (name, ulps[name])
+
+    assert prefill._use_triton(scales)
+    for width in (FFN, 20480):
+        gu = rows(2 * width)
+        g, u = gu.float().chunk(2, dim=-1)
+        check(f"swiglu_{width}", prefill._swiglu(gu), ((g * torch.sigmoid(g)) * u).bfloat16())
+
+    post, pre = torch.randn(2, DIM, generator=gen)
+    x, y = rows(DIM), rows(DIM)
+    check("input_norm", prefill._input_norm(x, pre), rms_norm_fp32(x, pre, 1e-5))
+    yn = rms_norm_fp32(y, post, 1e-8)
+    x[..., ::4] = -yn[..., ::4]  # Cancellation exposes adding an unrounded post-norm.
+    residual = (x.float() + yn.float()).bfloat16()
+    for has_pre in (True, False):
+        buf = torch.full_like(x, float("nan"))
+        skip = x.clone()
+        out, _ = prefill._residual_norm(skip, y, post, pre if has_pre else None, buf)
+        assert out is skip
+        check("residual_pre" if has_pre else "residual_final", out, residual)
+        if has_pre:
+            check("next_norm", buf, rms_norm_fp32(residual, pre, 1e-5))
+        else:
+            assert buf.isnan().all()
+
+    raw, y = rows(8704), rows(4096).view(n, 32, 128)
+    angle = torch.randn(1, 1, n, 64, generator=gen)
+    cos, sin = angle.cos(), angle.sin()
+    q, k, v, og = raw.split((4096, 256, 256, 4096), -1)
+    q = (rms_norm_fp32(q.view(1, n, 32, 128), None, 1e-5).float() * 3.87).bfloat16()
+    k = rms_norm_fp32(k.view(1, n, 2, 128), None, 1e-5).transpose(1, 2)
+    v = v.view(n, 2, 128).transpose(0, 1).contiguous()
+    for packed in (True, False):
+        got_q, got_k, got_v = prefill._qkv_norm_rope(raw, cos, sin, 3.87, packed)
+        if packed:
+            check("global_q", got_q, q[0])
+            check("global_k", got_k, k[0])
+        else:
+            check("swa_q", got_q, rotate_half_rope(q, cos.transpose(1, 2), sin.transpose(1, 2))[0])
+            check("swa_k", got_k, rotate_half_rope(k, cos, sin)[0])
+        assert got_v.is_contiguous() and torch.equal(got_v.view(torch.uint8), v.view(torch.uint8))
+    gated = (torch.sigmoid(og.float()) * y.view(1, n, 4096).float()).bfloat16()
+    check("sigmoid_gate", prefill._sigmoid_gate(raw, y), gated)
+    print("Triton interpreter max BF16 ULP", ulps, flush=True)
+    assert not torch.cuda.is_initialized()
 
 
 def check_streaming_attention():
@@ -144,11 +213,10 @@ def check_streaming_attention():
     assert not torch.cuda.is_initialized()
 
 
-def check_nonuniform_suffix():
-    # The cold tile and the suffix share its last query, with distinct Q for
-    # each head. Force the regular grid for the cold tile and use the real
-    # stream dispatcher for the single-token hit at a non-aligned position.
-    p, n = 4096, prefill.BM_TOK
+def check_nonuniform_suffix(p, cut):
+    # Force the regular grid for the cold chunk. Replay selected rows through
+    # the real dispatcher, including a single-token Split-KV hit at 4099.
+    n = prefill.BM_TOK
     gen = torch.Generator().manual_seed(2412)
     q = (torch.randn(n, 32, 128, generator=gen) / 4).bfloat16()
     keys, values = [torch.randint(-8, 8, (2, p+n, 128), generator=gen).bfloat16() for _ in range(2)]
@@ -157,29 +225,45 @@ def check_nonuniform_suffix():
     values.div_(8)
     for packed in (True, False):
         if packed:
-            bank = cpu_global(p+n, 2080)
+            bank = cpu_global(p+n, 0 if cut == 500 else 2080)
             cpu_write_global(bank, 0, keys, values)
             k, v, kc, km, vc, vm = bank
         else:
             k, v = (x[:, p:].contiguous() for x in (keys, values))
-            kc, vc = bank = tuple(F.pad(x[:, p-WINDOW:p], (0, 0, 0, STAGE)) for x in (keys, values))
+            kc, vc = bank = tuple(torch.full((2, WINDOW+STAGE, 128), float("nan"), dtype=x.dtype)
+                                  for x in (keys, values))
+            lo = max(0, p - WINDOW)
+            for ring, x in zip(bank, (keys, values)):
+                ring[:, torch.arange(lo, p) % WINDOW] = x[:, lo:p]
             km, vm = kc, vc
         out = torch.empty_like(q)
-        prefill._prefill_attention_gqa16[(1, 2)](
-            q, k, v, kc, km, vc, vm, out, p, n, kc.size(1), 2080 if packed else 0, packed,
+        tiles = (p % prefill.BM_TOK + n + prefill.BM_TOK - 1) // prefill.BM_TOK
+        prefill._prefill_attention_gqa16[(tiles, 2)](
+            q, k, v, kc, km, vc, vm, out, p, n, kc.size(1), k.size(1) - STAGE if packed else 0, packed,
             prefill.BM_TOK, prefill.BLOCK_N, prefill.SPLITS,
             num_warps=prefill.WARPS, num_stages=prefill.STAGES)
         if not packed:
             for ring, x in zip(bank, (keys, values)):
-                ring[:, :n-1] = x[:, p:-1]
-        suffix = prefill.stream(q[-1:], keys[:, -1:].contiguous(), values[:, -1:].contiguous(),
-                                bank, p+n-1)
-        torch.testing.assert_close(suffix, out[-1:], atol=0, rtol=0)
+                ring[:, torch.arange(p, cut) % WINDOW] = x[:, p:cut]
+        suffix = prefill.stream(q[cut-p:], keys[:, cut:].contiguous(), values[:, cut:].contiguous(),
+                                bank, cut)
+        assert torch.equal(suffix.view(torch.uint8), out[cut-p:].view(torch.uint8)), (packed, cut)
         # Check the head routing and values independently of the shared code.
-        lo = 0 if packed else p+n-WINDOW
-        score = q[-1].float().view(2, 16, 128) @ keys[:, lo:].float().transpose(1, 2)
-        ref = ((score / 128**.5).softmax(-1) @ values[:, lo:].float()).view_as(suffix)
-        torch.testing.assert_close(suffix.float(), ref, atol=.002, rtol=0)
+        lo = 0 if packed else max(0, p+n-WINDOW)
+        if p+n <= prefill.BLOCK_N:
+            # Check every causal row of the first tile. Only the PV operand
+            # rounds to BF16. The softmax denominator stays in FP32.
+            score = q.float().view(n, 2, 16, 128) @ keys.float().transpose(1, 2)
+            future = torch.arange(p+n) > torch.arange(p, p+n)[:, None]
+            logits = (score / 128**.5).masked_fill(future[:, None, None], -torch.inf)
+            prob = (logits - logits.amax(-1, keepdim=True)).exp()
+            num = prob.bfloat16().float() @ values.float()
+            ref = (num / prob.sum(-1, keepdim=True)).view_as(out).bfloat16()
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+        else:
+            score = q[-1].float().view(2, 16, 128) @ keys[:, lo:].float().transpose(1, 2)
+            ref = ((score / 128**.5).softmax(-1) @ values[:, lo:].float()).view_as(suffix[-1])
+            torch.testing.assert_close(suffix[-1].float(), ref, atol=.002, rtol=0)
     assert not torch.cuda.is_initialized()
 
 
@@ -336,13 +420,56 @@ class Build(unittest.TestCase):
                                      pos_buf=None, is_prefill=True)
         self.assertFalse(torch.cuda.is_initialized())
 
-    def test_triton_sm89_offline(self):
+    def _compile_sm89(self, tmp, fn, sig, const, options, *, dots=0):
         import triton
         from triton.backends.compiler import GPUTarget
         from triton.compiler import ASTSource
 
-        stats = {}
         # Pass the target explicitly, so Triton never asks a device about its architecture.
+        sig = sig + ["constexpr"]*len(const)
+        src = ASTSource(fn, signature=dict(zip(fn.arg_names, sig, strict=True)),
+                        constexprs=const, attrs={(i,): [["tt.divisibility", 16]]
+                                                for i, ty in enumerate(sig) if ty.startswith("*")})
+        kernel = triton.compile(src, target=GPUTarget("cuda", 89, 32), options=options)
+        self.assertLess(kernel.metadata.shared, 99 * 1024)
+        if dots:
+            ops = [line for line in kernel.asm["ttir"].splitlines() if "tt.dot " in line]
+            self.assertEqual(len(ops), dots)
+            for dot in ops:
+                self.assertEqual(dot.count("xbf16>"), 2)
+                self.assertIn("xf32>", dot)
+            self.assertIn("cp.async.", kernel.asm["ptx"])
+        path = Path(tmp) / f"{kernel.name}.ptx"
+        path.write_text(kernel.asm["ptx"], encoding="utf-8")
+        result = subprocess.run([build_ext.CUDA / "bin/ptxas.exe", "-arch=sm_89", "-v",
+                                 path, "-o", path.with_suffix(".cubin")], check=True,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(build_ext.check_spills(result.stdout), 1)
+        sass = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe", "--dump-sass",
+                                        path.with_suffix(".cubin")], text=True)
+        build_ext.check_local_memory(sass, [kernel.name])
+        self.assertNotIn(".TF32", sass)
+        native = path.with_name("triton.cubin")
+        native.write_bytes(kernel.asm["cubin"])
+        usage = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe",
+                                         "--dump-resource-usage", native], text=True)
+        self.assertIn("STACK:0 SHARED:0 LOCAL:0", usage)
+        raw = path.with_suffix(".bin")
+        raw.write_bytes(triton_text(kernel.asm["cubin"], kernel.name))
+        native_sass = subprocess.check_output([build_ext.CUDA / "bin/nvdisasm.exe",
+                                               "--binary", "SM89", raw], text=True)
+        if dots:
+            self.assertIn("HMMA.16816.F32.BF16", native_sass)
+        if fn is prefill._qkv_norm_rope_bf16_kernel and not const["IS_GLOBAL"]:
+            self.assertNotIn("FFMA", native_sass)  # preserve the two rounded RoPE products
+        self.assertNotRegex(native_sass, r"\b(?:LDL|STL|TF32)\b")
+        regs = int(re.search(r"Used (\d+) registers", result.stdout)[1])
+        return dict(registers=regs, shared=kernel.metadata.shared,
+                    spill_stores=0, spill_loads=0, stack_bytes=0,
+                    ldl_count=0, stl_count=0)
+
+    def test_triton_sm89_offline(self):
+        stats = {}
         with tempfile.TemporaryDirectory(dir=HERE) as tmp, patch.dict(os.environ, TRITON_CACHE_DIR=tmp):
             for variant in ("swa", "hybrid", "split", "merge"):
                 packed = variant != "swa"
@@ -358,46 +485,35 @@ class Build(unittest.TestCase):
                 else:
                     fn = prefill._prefill_attention_gqa16
                     const.update(GLOBAL=packed)
-                sig += ["constexpr"]*len(const)
-                src = ASTSource(fn, signature=dict(zip(fn.arg_names, sig, strict=True)),
-                                constexprs=const, attrs={(i,): [["tt.divisibility", 16]]
-                                                        for i, ty in enumerate(sig) if ty.startswith("*")})
-                kernel = triton.compile(src, target=GPUTarget("cuda", 89, 32), options=options)
-                self.assertLess(kernel.metadata.shared, 99 * 1024)
-                if variant != "merge":
-                    dots = [line for line in kernel.asm["ttir"].splitlines() if "tt.dot " in line]
-                    self.assertEqual(len(dots), 4 if packed else 2)
-                    for dot in dots:
-                        self.assertEqual(dot.count("xbf16>"), 2)
-                        self.assertIn("xf32>", dot)
-                    self.assertIn("cp.async.", kernel.asm["ptx"])
-                path = Path(tmp) / "stream.ptx"
-                path.write_text(kernel.asm["ptx"], encoding="utf-8")
-                result = subprocess.run([build_ext.CUDA / "bin/ptxas.exe", "-arch=sm_89", "-v",
-                                         path, "-o", path.with_suffix(".cubin")], check=True,
-                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                self.assertEqual(build_ext.check_spills(result.stdout), 1)
-                sass = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe", "--dump-sass",
-                                                path.with_suffix(".cubin")], text=True)
-                build_ext.check_local_memory(sass, [kernel.name])
-                self.assertNotIn(".TF32", sass)
-                native = path.with_name("triton.cubin")
-                native.write_bytes(kernel.asm["cubin"])
-                usage = subprocess.check_output([build_ext.CUDA / "bin/cuobjdump.exe",
-                                                 "--dump-resource-usage", native], text=True)
-                self.assertIn("STACK:0 SHARED:0 LOCAL:0", usage)
-                raw = path.with_suffix(".bin")
-                raw.write_bytes(triton_text(kernel.asm["cubin"], kernel.name))
-                native_sass = subprocess.check_output([build_ext.CUDA / "bin/nvdisasm.exe",
-                                                       "--binary", "SM89", raw], text=True)
-                if variant != "merge":
-                    self.assertIn("HMMA.16816.F32.BF16", native_sass)
-                self.assertNotRegex(native_sass, r"\b(?:LDL|STL|TF32)\b")
-                regs = int(re.search(r"Used (\d+) registers", result.stdout)[1])
-                stats[variant] = dict(registers=regs, shared=kernel.metadata.shared,
-                                      spill_stores=0, spill_loads=0, stack_bytes=0,
-                                      ldl_count=0, stl_count=0)
+                stats[variant] = self._compile_sm89(
+                    tmp, fn, sig, const, options, dots=0 if variant == "merge" else 4 if packed else 2)
         STATS["offline_triton_attention"] = stats
+        self.assertFalse(torch.cuda.is_initialized())
+
+    def test_triton_sm89_epilogues(self):
+        stats = {}
+        bf, fp = "*bf16", "*fp32"
+        act = dict(num_warps=prefill.ACT_WARPS)
+        norm = dict(num_warps=prefill.NORM_WARPS)
+        block = prefill.ACT_BLOCK
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TRITON_CACHE_DIR=tmp):
+            for width in (FFN, 20480):
+                stats[f"swiglu_{width}"] = self._compile_sm89(
+                    tmp, prefill._swiglu_bf16_kernel, [bf, bf], dict(WIDTH=width, BLOCK=block), act)
+            stats["input_norm"] = self._compile_sm89(
+                tmp, prefill._rms_norm_bf16_kernel, [bf, fp, bf],
+                dict(stride_x=DIM, stride_o=DIM, D=DIM, EPS=1e-5), norm)
+            for pre in (True, False):
+                stats["residual_pre" if pre else "residual_final"] = self._compile_sm89(
+                    tmp, prefill._residual_add_rms_norm_bf16_kernel, [bf, bf, fp, fp, bf],
+                    dict(D=DIM, HAS_PRE=pre), norm)
+            for packed in (False, True):
+                stats["qkv_global" if packed else "qkv_swa"] = self._compile_sm89(
+                    tmp, prefill._qkv_norm_rope_bf16_kernel, [bf, fp, fp, bf, bf, bf, "fp32"],
+                    dict(IS_GLOBAL=packed), dict(num_warps=1, enable_fp_fusion=False))
+            stats["sigmoid_gate"] = self._compile_sm89(
+                tmp, prefill._sigmoid_gate_bf16_kernel, [bf, bf, bf], dict(BLOCK=block), act)
+        STATS["offline_triton_epilogues"] = stats
         self.assertFalse(torch.cuda.is_initialized())
 
     def test_triton_interpreter(self):
@@ -406,15 +522,34 @@ class Build(unittest.TestCase):
                        cwd=ROOT, check=True,
                        env=dict(os.environ, TRITON_INTERPRET="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"))
 
+    def test_stream_from_zero(self):
+        # Meta tensors exercise every legal cold launch shape without backing storage.
+        q = torch.empty(1024, 32, 128, device="meta", dtype=torch.bfloat16)
+        ring = tuple(q.new_empty((2, WINDOW + STAGE, 128)) for _ in range(2))
+        with patch.object(prefill, "_use_triton", return_value=True), \
+                patch.object(prefill, "_prefill_attention_gqa16") as regular:
+            for bank in (ring, cpu_global(1024, 512)):
+                for n in range(1, 1025):
+                    k = q.new_empty((2, n, 128))
+                    y = prefill.stream(q[:n], k, k, bank, 0)
+                    tiles = (n + prefill.BM_TOK - 1) // prefill.BM_TOK
+                    regular.__getitem__.assert_called_with((tiles, 2))
+                    args = regular.__getitem__.return_value.call_args.args
+                    self.assertIs(args[7], y)
+                    self.assertEqual((args[8], args[9], args[12]), (0, n, len(bank) == 6))
+
     def test_stream_dispatch(self):
         # Check the launch conditions without allocating a long-context KV cache.
-        for p, n, packed, split in ((3968, 128, True, False), (3969, 128, True, True),
+        for p, n, packed, split in ((1, 64, True, False), (500, 200, False, False),
+                                    (1024, 1024, False, False), (2048, 1024, True, False),
+                                    (3968, 128, True, False), (3969, 128, True, True),
                                     (15000, 16, True, True), (15000, 129, True, False),
                                     (260000, 1, False, False), (260000, 1024, True, False)):
             q = torch.empty(n, 32, 128, dtype=torch.bfloat16)
             k = torch.empty(2, n, 128, dtype=torch.bfloat16)
             bank = cpu_global(1, 0) if packed else (k, k)
-            with patch.object(prefill, "_prefill_attention_gqa16") as regular, \
+            with patch.object(prefill, "_use_triton", return_value=True), \
+                    patch.object(prefill, "_prefill_attention_gqa16") as regular, \
                     patch.object(prefill, "_prefill_attention_gqa16_splitk") as parallel, \
                     patch.object(prefill, "_merge_gqa16_splitk") as merge:
                 out = prefill.stream(q, k, k, bank, p)
@@ -600,7 +735,8 @@ class Algebra(unittest.TestCase):
     def test_gqa16_query_rows_and_split_coverage(self):
         bm, bn, splits = prefill.BM_TOK, prefill.BLOCK_N, prefill.SPLITS
         self.assertEqual(bn % bm, 0)
-        for p, n in ((0, 1), (2048, 35), (4095, 3), (15000, 16), (65537, 128),
+        for p, n in ((0, 1), (0, 1024), (1, 64), (500, 200), (1024, 1024),
+                     (2048, 35), (4095, 3), (15000, 16), (65537, 128),
                      (260000, 1024), (262143, 1)):
             begin = torch.arange(-(p % bm), n, bm)[:, None, None]
             r = torch.arange(bm*16)[None, None, :]
@@ -2641,6 +2777,73 @@ def cpu_read_global(bank, start, end):
     return tuple(parts)
 
 
+def check_suffix_prefill(n, cuts, window, cold_chunk=1024):
+    """Run the public prefill APIs with SWA then Global, substituting projections and native KV I/O."""
+    from muse_w4a8_engine import MuseGlimmerLayerW4A8
+
+    def qkvg(h):
+        assert h.size(1) > 1  # never select decode GEMV
+        return torch.cat((h, h[..., :8704-DIM]), -1)
+
+    gen = torch.Generator().manual_seed(427)
+    ids = torch.arange(n)
+    embeddings = torch.randn(n, DIM, generator=gen).bfloat16()
+    layers = [MuseGlimmerLayerW4A8(i, bool(i)) for i in range(2)]
+    for layer in layers:
+        layer.input_layernorm, layer.post_attention_layernorm = torch.rand(2, DIM, generator=gen)
+        layer.pre_feedforward_layernorm, layer.post_feedforward_layernorm = torch.rand(2, DIM, generator=gen)
+        layer.qkvg_proj = SimpleNamespace(forward=qkvg)
+        layer.o_proj = SimpleNamespace(forward=lambda h: F.pad(h, (0, DIM-4096)))
+        layer.gate_up_proj = SimpleNamespace(forward=lambda h: h.repeat(1, 1, 6))
+        layer.down_proj = SimpleNamespace(forward=lambda h: h[..., :DIM].contiguous())
+
+    def write(bank, start, k, v):
+        if len(bank) == 6:
+            cpu_write_global(bank, start, k, v)
+        else:
+            for t, src in zip(bank, (k, v)):
+                t[:, torch.arange(start, start+k.size(1)) % WINDOW] = src
+
+    def read(bank, start, end):
+        if len(bank) == 6:
+            return cpu_read_global(bank, start, end)
+        return tuple(t[:, torch.arange(start, end) % WINDOW] for t in bank)
+
+    def rope(pos):
+        angle = pos.float()[:, None, :, None] * torch.linspace(.001, 1., 64)
+        return angle.cos(), angle.sin()
+
+    spec = controller(taps=(0, 1))
+    spec.engine = SimpleNamespace(layers=layers, embed=lambda tok: embeddings[tok], _make_rope=rope,
+                                  norm_weight=None, output_multiplier=1., softcap=20.,
+                                  lm_head=SimpleNamespace(forward=lambda h: h[..., :20]))
+    ring = tuple(torch.zeros(2, WINDOW+STAGE, 128, dtype=torch.bfloat16) for _ in range(2))
+    packed = cpu_global(n, window)
+    spec._kv = (ring, packed)
+    with patch("torch.cuda.device", return_value=nullcontext()), \
+            patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
+            patch.object(prefill, "gather", side_effect=read):
+        for t in packed:
+            t.zero_()
+        first, taps, _ = spec.prefill_with_taps(ids, tail_len=n, chunk_size=cold_chunk)
+        expected = [t.clone() for t in (*ring, *packed)]
+        for p in cuts:
+            for t in (*ring, *packed):
+                t.zero_()
+            if p:
+                _, prefix, _ = spec.prefill_with_taps(ids[:p], tail_len=p)
+                assert torch.equal(prefix.view(torch.uint8), taps[:p].view(torch.uint8)), p
+            else:
+                spec.restore_position(0)
+            seed, tail, start = spec.prefill_suffix_with_taps(
+                ids[p:], p, tail_len=n, chunk_size=1024 if p else min(257, n-1))
+            assert (seed, start, spec.position) == (first, p, n), p
+            assert torch.equal(tail.view(torch.uint8), taps[p:].view(torch.uint8)), p
+            for actual, ref in zip((*ring, *packed), expected, strict=True):
+                assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8)), p
+    print(f"Byte-identical KV, taps and matching seed for {n} tokens, cuts {cuts}", flush=True)
+
+
 class Runner(unittest.TestCase):
     def test_q4_stage_and_serial_commit(self):
         """All 13 layers and two heads. Compare permuted paths to one-row commits."""
@@ -3000,94 +3203,45 @@ class Runner(unittest.TestCase):
                 self.assertTrue(torch.equal(actual, dense[:, p:]))
 
     def test_suffix_sdpa_and_kv_on_cpu(self):
-        # Exercise run_chunk with the real RoPE, SDPA, Q4 codec, tap copies and
-        # logits. Stand in for the weight projections and the native cache I/O.
-        from muse_w4a8_engine import MuseGlimmerLayerW4A8
+        check_suffix_prefill(700, (0, 1, 500, 699), window=0)
+        check_suffix_prefill(2112, (1024, 2048), window=1056, cold_chunk=1000)
 
-        def qkvg(h):
-            self.assertGreater(h.size(1), 1)  # never select decode GEMV
-            return torch.cat((h, h[..., :8704-DIM]), -1)
+    def test_prefill_cache_order(self):
+        self.assertEqual(prefill.PREFILL_SDPA_LIMIT, 0)
+        for p, n in ((0, 1), (0, 1024), (1, 64), (500, 200), (1024, 1024), (2048, 64), (3071, 4)):
+            raw = torch.randn(1, n, 8704, generator=torch.Generator().manual_seed(p)).bfloat16()
+            cos = torch.ones(1, 1, n, 64)
+            for packed in (False, True):
+                with self.subTest(p=p, n=n, packed=packed):
+                    layer = SimpleNamespace(is_global=packed, q_scale=3.87,
+                                            qkvg_proj=SimpleNamespace(forward=lambda h: raw),
+                                            o_proj=SimpleNamespace(forward=lambda h: h))
+                    bank = object()
+                    calls = Mock()
+                    calls.stream.return_value = torch.zeros(n, 32, 128, dtype=torch.bfloat16)
+                    with patch.object(cuda, "prefill_write_q4_kv_b1", calls.write), \
+                            patch.object(prefill, "stream", calls.stream):
+                        prefill._attend(layer, bank, raw, p, cos, torch.zeros_like(cos))
+                    order = ["write", "stream"] if packed else ["stream", "write"]
+                    self.assertEqual([c[0] for c in calls.mock_calls], order)
+                    q, k, v, src, start = calls.stream.call_args.args
+                    self.assertEqual((src, start, q.shape), (bank, p, (n, 32, 128)))
+                    self.assertTrue(q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+                    self.assertTrue(torch.equal(v, raw[0, :, 4352:4608].view(n, 2, 128).transpose(0, 1)))
+                    calls.write.assert_called_once_with(bank, p, k, v)
 
-        layers = [MuseGlimmerLayerW4A8(i, bool(i)) for i in range(2)]
-        for layer in layers:
-            layer.input_layernorm = layer.post_attention_layernorm = torch.ones(DIM)
-            layer.pre_feedforward_layernorm = layer.post_feedforward_layernorm = torch.ones(DIM)
-            layer.qkvg_proj = SimpleNamespace(forward=qkvg)
-            layer.o_proj = SimpleNamespace(forward=lambda h: F.pad(h, (0, DIM-4096)))
-            layer.gate_up_proj = SimpleNamespace(forward=lambda h: torch.cat((h, h), -1))
-            layer.down_proj = SimpleNamespace(forward=lambda h: h)
-
-        def write(bank, start, k, v):
-            if len(bank) == 6:
-                cpu_write_global(bank, start, k, v)
-            else:
-                for t, src in zip(bank, (k, v)):
-                    t[:, start:start+k.size(1)] = src
-
-        def read(bank, start, end):
-            if len(bank) == 6:
-                return cpu_read_global(bank, start, end)
-            return tuple(t[:, start:end] for t in bank)
-
-        def rope(pos):
-            angle = pos.float()[:, None, :, None] * torch.linspace(.001, 1., 64)
-            return angle.cos(), angle.sin()
-
-        ids = torch.arange(700)
-        embeddings = torch.randn(len(ids), DIM, generator=torch.Generator().manual_seed(427)).bfloat16()
-        spec = controller(taps=(0, 1))
-        spec.engine = SimpleNamespace(layers=layers, embed=lambda tok: embeddings[tok], _make_rope=rope,
-                                      norm_weight=None, output_multiplier=1., softcap=20.,
-                                      lm_head=SimpleNamespace(forward=lambda h: h[..., :20]))
-        ring = tuple(torch.zeros(2, WINDOW+STAGE, 128, dtype=torch.bfloat16) for _ in range(2))
-        packed = cpu_global(len(ids), 0)
-        spec._kv = (ring, packed)
-        with patch("torch.cuda.device", return_value=nullcontext()), \
-                patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
-                patch.object(prefill, "gather", side_effect=read):
-            for t in packed:
-                t.zero_()
-            first, taps, _ = spec.prefill_with_taps(ids)
-            expected = [t.clone() for t in (*ring, *packed)]
-            for p in (500, 699):
-                for t in (*ring, *packed):
-                    t.zero_()
-                spec.prefill_with_taps(ids[:p])
-                seed, tail, start = spec.prefill_suffix_with_taps(ids[p:], p)
-                self.assertEqual((seed, start, spec.position), (first, p, len(ids)))
-                self.assertTrue(torch.equal(tail, taps[p:]))
-                for actual, ref in zip((*ring, *packed), expected, strict=True):
-                    self.assertTrue(torch.equal(actual.view(torch.uint8), ref.view(torch.uint8)))
-
-    def test_swa_sdpa_to_stream_boundary(self):
-        p, n = prefill.SDPA_LIMIT - 1, 4
-        raw = torch.randn(1, n, 8704, generator=torch.Generator().manual_seed(7)).bfloat16()
-        layer = SimpleNamespace(is_global=False, q_scale=3.87, attn_scale=128**-.5,
-                                qkvg_proj=SimpleNamespace(forward=lambda h: raw),
-                                o_proj=SimpleNamespace(forward=lambda h: h))
-        bank = tuple(torch.zeros(2, WINDOW+STAGE, 128, dtype=torch.bfloat16) for _ in range(2))
-        writes = []
-
-        def write(bank, start, k, v):
-            writes.append((start, k.size(1)))
-            for dst, src in zip(bank, (k, v)):
-                dst[:, torch.arange(start, start+k.size(1)) % WINDOW] = src
-
-        def stream(q, k, v, bank, start):
-            self.assertEqual((start, len(q), k.size(1)), (p+1, n-1, n-1))
-            self.assertTrue(q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
-            self.assertEqual(writes, [(p, 1)])
-            self.assertTrue(torch.equal(bank[1][:, p % WINDOW], raw[0, 0, 4352:4608].view(2, 128)))
-            return torch.zeros_like(q)
-
-        cos = torch.ones(1, 1, n, 64)
-        old = tuple(torch.zeros(2, p, 128, dtype=torch.bfloat16) for _ in range(2))
-        with patch.object(prefill, "gather", return_value=old), \
-                patch.object(cuda, "prefill_write_q4_kv_b1", side_effect=write), \
-                patch.object(prefill, "stream", side_effect=stream):
-            prefill._attend(layer, bank, raw, p, cos, torch.zeros_like(cos),
-                            prefill._sdpa_blocks(p, p+n, raw.device))
-        self.assertEqual(writes, [(p, 1), (p+1, n-1)])
+    def test_sdpa_diagnostic_limit(self):
+        self.assertEqual(engine.SDPA_LIMIT, 3072)
+        spec = controller(p=3071)
+        spec.max_seq_len = 4096
+        tokens = torch.tensor([1])
+        layout = (mask_tensor([1]), torch.zeros(1, dtype=torch.int32))
+        with patch.object(spec, "_launch") as launch:
+            spec.verify_step_sdpa(tokens, *layout)
+            launch.assert_called_once_with(1, [0])
+            spec.restore_position(3072)
+            with self.assertRaisesRegex(ValueError, "SDPA diagnostic"):
+                spec.verify_step_sdpa(tokens, *layout)
 
     def test_xhigh_needle(self):
         chat = runner.Chat(runner.MODEL)

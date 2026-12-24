@@ -1,7 +1,7 @@
 """Bounded prefill using the checkpoint's batched W4A8 projections.
 
-Long chunks stream KV tiles shared by all 16 queries of a KV head. Short
-continuations can evaluate the same Global KV partitions in parallel.
+All CUDA chunks stream KV tiles shared by all 16 queries of a KV head.
+Short continuations can evaluate the same Global KV partitions in parallel.
 """
 import torch
 import torch.nn.functional as F
@@ -10,12 +10,100 @@ import triton.language as tl
 
 from muse_w4a8_engine import rms_norm_fp32, rotate_half_rope
 from . import muse_262k_cuda as cuda
-from .layout import STAGE, WINDOW
+from .layout import DIM, STAGE, WINDOW
 
-SDPA_LIMIT = 3072
-SDPA_BLOCK = 1024
+SDPA_LIMIT = 3072  # Scratch bound imported by verify_step_sdpa.
+PREFILL_SDPA_LIMIT = 0
 BM_TOK, BLOCK_N, WARPS, STAGES = 4, 64, 8, 2
 SPLITS = 16
+ACT_BLOCK, ACT_WARPS, NORM_WARPS = 512, 2, 16
+
+
+@triton.jit
+def _swiglu_bf16_kernel(GU, Out, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    # Both the checkpoint (19968) and a 20480-wide FFN tile exactly.
+    tl.static_assert(WIDTH % BLOCK == 0)
+    row = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ptr = GU + row * (2 * WIDTH) + col
+    g = tl.load(ptr).to(tl.float32)
+    u = tl.load(ptr + WIDTH).to(tl.float32)
+    tl.store(Out + row * WIDTH + col, ((g * tl.sigmoid(g)) * u).to(tl.bfloat16))
+
+
+@triton.jit
+def _weighted_rms(x, W, col, D: tl.constexpr, EPS: tl.constexpr):
+    # Padded lanes contribute zero to the sum, never to the divisor.
+    mean = tl.div_rn(tl.sum(x * x, 0), D * 1.0)
+    w = tl.load(W + col, col < D, 0.).to(tl.float32)
+    return ((x * tl.rsqrt(mean + EPS)) * w).to(tl.bfloat16)
+
+
+@triton.jit
+def _rms_norm_bf16_kernel(X, W, Out, stride_x: tl.constexpr, stride_o: tl.constexpr,
+                          D: tl.constexpr, EPS: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, triton.next_power_of_2(D))
+    x = tl.load(X + row * stride_x + col, col < D, 0.).to(tl.float32)
+    tl.store(Out + row * stride_o + col, _weighted_rms(x, W, col, D, EPS), col < D)
+
+
+@triton.jit
+def _residual_add_rms_norm_bf16_kernel(X, Y, W_post, W_pre, H_out,
+                                      D: tl.constexpr, HAS_PRE: tl.constexpr):
+    col = tl.arange(0, triton.next_power_of_2(D))
+    off = tl.program_id(0) * D + col
+    y = tl.load(Y + off, col < D, 0.).to(tl.float32)
+    x = tl.load(X + off, col < D, 0.).to(tl.float32)
+    # rms_norm_fp32 returns BF16. Round both that value and the sum before
+    # computing the next norm so the taps and next projection see the same X.
+    post = _weighted_rms(y, W_post, col, D, 1e-8)
+    residual = (x + post.to(tl.float32)).to(tl.bfloat16)
+    tl.store(X + off, residual, col < D)
+    if HAS_PRE:
+        h = _weighted_rms(residual.to(tl.float32), W_pre, col, D, 1e-5)
+        tl.store(H_out + off, h, col < D)
+
+
+@triton.jit
+def _qkv_norm_rope_bf16_kernel(Raw, Cos, Sin, Q, K, V, q_scale, IS_GLOBAL: tl.constexpr):
+    head = tl.program_id(0)
+    tok = tl.program_id(1)
+    n = tl.num_programs(1)
+    col = tl.arange(0, 128)
+    raw = tl.load(Raw + tok * 8704 + head * 128 + col)
+    if head >= 34:
+        tl.store(V + ((head - 34) * n + tok) * 128 + col, raw)
+    else:
+        x = raw.to(tl.float32)
+        inv = tl.rsqrt(tl.sum(x * x, 0) * (1.0 / 128.0) + 1e-5)
+        norm = (x * inv).to(tl.bfloat16)
+        if head < 32:
+            norm = (norm.to(tl.float32) * q_scale).to(tl.bfloat16)
+            dst = Q + (tok * 32 + head) * 128
+        else:
+            dst = K + ((head - 32) * n + tok) * 128
+        if IS_GLOBAL:
+            tl.store(dst + col, norm)
+        else:
+            # rotate_half_rope pairs d with d+64. Keep the two products
+            # separately rounded, including when they nearly cancel.
+            d = tl.arange(0, 64)
+            c = tl.load(Cos + tok * 64 + d).to(tl.float32)
+            s = tl.load(Sin + tok * 64 + d).to(tl.float32)
+            lo, hi = tl.split(tl.trans(tl.reshape(norm.to(tl.float32), (2, 64))))
+            tl.store(dst + d, (lo * c - hi * s).to(tl.bfloat16))
+            tl.store(dst + 64 + d, (hi * c + lo * s).to(tl.bfloat16))
+
+
+@triton.jit
+def _sigmoid_gate_bf16_kernel(Raw, Y, Out, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    off = row * 4096 + col
+    og = tl.load(Raw + row * 8704 + 4608 + col).to(tl.float32)
+    y = tl.load(Y + off).to(tl.float32)
+    tl.store(Out + off, (tl.sigmoid(og) * y).to(tl.bfloat16))
 
 
 @triton.jit
@@ -178,8 +266,14 @@ def _merge_gqa16_splitk(Parts, Y, SPLITS: tl.constexpr):
     tl.store(Y + row[:, None] * 128 + dim[None, :], out)
 
 
+def _use_triton(x):
+    return x.is_cuda or triton.knobs.runtime.interpret
+
+
 def stream(q, k, v, bank, start):
     """Q is [T,32,128]. Chunk K/V are [2,T,128], already rotated for SWA."""
+    if start < PREFILL_SDPA_LIMIT or not _use_triton(q):
+        return _sdpa_reference(q, k, v, bank, start)
     n = q.size(0)
     packed = len(bank) == 6
     window = 0
@@ -218,82 +312,103 @@ def _project(proj, x):
     return proj.forward(x)
 
 
-def _sdpa_blocks(start, end, device):
-    # Use the same absolute SDPA boundaries and causal vs masked backend as
-    # full 1024-token chunks, even when a suffix starts inside one of them.
-    blocks = []
-    for base in range(start // SDPA_BLOCK * SDPA_BLOCK, min(end, SDPA_LIMIT), SDPA_BLOCK):
-        masks = (None, None)
-        if base:
-            pos = torch.arange(base, base + SDPA_BLOCK, device=device)
-            delta = pos[:, None] - torch.arange(base + SDPA_BLOCK, device=device)[None, :]
-            causal = (delta >= 0)[None, None]
-            masks = (causal & (delta < WINDOW)[None, None], causal)
-        blocks.append((base, masks))
-    return blocks
-
-
-def _short_attention(layer, bank, q, k, v, start, blocks):
-    n = q.size(1)
-    if layer.is_global:
-        keys, values = gather(bank, 0, start + n)
+def _sdpa_reference(q, k, v, bank, start):
+    """Fixed absolute tiles keep CPU SDPA reductions invariant to suffix cuts."""
+    block = 128
+    end = start + q.size(0)
+    packed = len(bank) == 6
+    lo = 0 if packed else max(0, start - WINDOW)
+    if packed:
+        k, v = gather(bank, 0, end)
     elif start:
-        old_k, old_v = gather(bank, 0, start)
-        keys, values = torch.cat((old_k, k), 1), torch.cat((old_v, v), 1)
-    else:
-        keys, values = k, v
+        prev_k, prev_v = gather(bank, lo, start)
+        k, v = torch.cat((prev_k, k), 1), torch.cat((prev_v, v), 1)
     outputs = []
-    for base, masks in blocks:
-        end = base + SDPA_BLOCK
-        first, last = max(base, start), min(end, start + n)
-        query = q[:, first-start:last-start]
-        key, value = keys[:, :end].contiguous(), values[:, :end].contiguous()
-        # Only the attention operands need padding. No cached token is
-        # projected again and padded keys are always to the right of live Q.
-        if first > base or last < end:
-            query = F.pad(query, (0, 0, 0, 0, first - base, end - last))
-        if last < end:
-            key = F.pad(key, (0, 0, 0, end - last))
-            value = F.pad(value, (0, 0, 0, end - last))
-        y = F.scaled_dot_product_attention(
-            query.transpose(1, 2), key[None], value[None], attn_mask=masks[int(layer.is_global)],
-            is_causal=base == 0, enable_gqa=True, scale=layer.attn_scale)
-        outputs.append(y.transpose(1, 2)[0, first-base:last-base].contiguous())
-    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+    for base in range(start - start % block, end, block):
+        stop = base + block
+        first, last = max(start, base), min(end, stop)
+        left = 0 if packed else max(0, base - WINDOW)
+        query = F.pad(q[first-start:last-start], (0, 0, 0, 0, first-base, stop-last))
+        # At a wrapped suffix the evicted rows only face padded queries.
+        begin = max(lo, left)
+        keys, values = (F.pad(t[:, begin-lo:last-lo], (0, 0, begin-left, stop-last)) for t in (k, v))
+        delta = torch.arange(base, stop, device=q.device)[:, None] - torch.arange(left, stop, device=q.device)
+        mask = delta >= 0
+        if not packed:
+            mask &= delta < WINDOW
+        y = F.scaled_dot_product_attention(query.transpose(0, 1)[None], keys[None], values[None],
+                                           attn_mask=mask, enable_gqa=True)
+        outputs.append(y[0].transpose(0, 1)[first-base:last-base])
+    return torch.cat(outputs)
 
 
-def _attend(layer, bank, h, start, cos, sin, blocks):
-    n = h.shape[1]
+def _qkv_norm_rope(raw, cos, sin, q_scale, is_global):
+    n = raw.size(1)
+    if _use_triton(raw):
+        q = raw.new_empty((n, 32, 128))
+        k = raw.new_empty((2, n, 128))
+        v = torch.empty_like(k)
+        _qkv_norm_rope_bf16_kernel[(36, n)](
+            raw, cos, sin, q, k, v, q_scale, is_global, num_warps=1, enable_fp_fusion=False)
+        return q, k, v
+    q, k, v, _ = raw.split((4096, 256, 256, 4096), -1)
+    q = (rms_norm_fp32(q.view(n, 32, 128), None, 1e-5).float() * q_scale).bfloat16()
+    k = rms_norm_fp32(k.view(n, 2, 128), None, 1e-5).transpose(0, 1)
+    if not is_global:
+        q = rotate_half_rope(q, cos[0].transpose(0, 1), sin[0].transpose(0, 1))
+        k = rotate_half_rope(k, cos[0], sin[0])
+    return q, k.contiguous(), v.view(n, 2, 128).transpose(0, 1).contiguous()
+
+
+def _sigmoid_gate(raw, y):
+    n = raw.size(1)
+    if not _use_triton(raw):
+        return (torch.sigmoid(raw[..., 4608:].float()) * y.view(1, n, 4096).float()).bfloat16()
+    out = raw.new_empty((1, n, 4096))
+    _sigmoid_gate_bf16_kernel[(4096 // ACT_BLOCK, n)](raw, y, out, ACT_BLOCK, num_warps=ACT_WARPS)
+    return out
+
+
+def _attend(layer, bank, h, start, cos, sin):
     raw = _project(layer.qkvg_proj, h)
-    q, k, v, og = raw.split((4096, 256, 256, 4096), -1)
-    q = (rms_norm_fp32(q.view(1, n, 32, 128), None, 1e-5).float() * layer.q_scale).bfloat16()
-    k = rms_norm_fp32(k.view(1, n, 2, 128), None, 1e-5).transpose(1, 2)
-    v = v.view(n, 2, 128).transpose(0, 1).contiguous()
+    q, k, v = _qkv_norm_rope(raw, cos, sin, layer.q_scale, layer.is_global)
     if layer.is_global:
-        k = k[0].contiguous()
         cuda.prefill_write_q4_kv_b1(bank, start, k, v)
-    else:
-        q = rotate_half_rope(q, cos.transpose(1, 2), sin.transpose(1, 2))
-        k = rotate_half_rope(k, cos, sin)[0].contiguous()
-
-    if not blocks:
-        y = stream(q[0], k, v, bank, start)
-    else:
-        cut = min(n, SDPA_LIMIT - start)
-        y = _short_attention(layer, bank, q[:, :cut], k[:, :cut], v[:, :cut], start, blocks)
-        if cut < n:
-            # A chunk crossing the backend boundary still uses the original
-            # ring for its first queries. Commit that portion before streaming.
-            if not layer.is_global:
-                cuda.prefill_write_q4_kv_b1(bank, start, k[:, :cut].contiguous(), v[:, :cut].contiguous())
-                k, v = k[:, cut:].contiguous(), v[:, cut:].contiguous()
-            start += cut
-            y = torch.cat((y, stream(q[0, cut:], k, v, bank, start)))
+    y = stream(q, k, v, bank, start)
     if not layer.is_global:
         # The old ring is still needed by the earliest queries of this chunk.
         cuda.prefill_write_q4_kv_b1(bank, start, k, v)
-    gated = (torch.sigmoid(og.float()) * y.reshape(1, n, 4096).float()).bfloat16()
-    return _project(layer.o_proj, gated)
+    return _project(layer.o_proj, _sigmoid_gate(raw, y))
+
+
+def _swiglu(gu):
+    if not _use_triton(gu):
+        gate, up = gu.chunk(2, dim=-1)
+        gate = gate.float()
+        return ((gate * torch.sigmoid(gate)) * up.float()).bfloat16()
+    n, width = gu.size(1), gu.size(2) // 2
+    act = gu.new_empty((1, n, width))
+    _swiglu_bf16_kernel[(width // ACT_BLOCK, n)](gu, act, width, ACT_BLOCK, num_warps=ACT_WARPS)
+    return act
+
+
+def _input_norm(x, weight):
+    if not _use_triton(x):
+        return rms_norm_fp32(x, weight, 1e-5)
+    h = torch.empty_like(x)
+    _rms_norm_bf16_kernel[(x.size(1),)](
+        x, weight, h, x.stride(1), h.stride(1), DIM, 1e-5, num_warps=NORM_WARPS)
+    return h
+
+
+def _residual_norm(x, y, post, pre, h):
+    if not _use_triton(x):
+        x = x + rms_norm_fp32(y, post, 1e-8)
+        return x, rms_norm_fp32(x, pre, 1e-5) if pre is not None else None
+    # Reuse the projection input buffer for every norm in this chunk.
+    _residual_add_rms_norm_bf16_kernel[(x.size(1),)](
+        x, y, post, pre if pre is not None else post, h, DIM, pre is not None, num_warps=NORM_WARPS)
+    return x, h
 
 
 def run_chunk(engine, banks, tokens, start, taps, *, tap_slice=None):
@@ -307,20 +422,16 @@ def run_chunk(engine, banks, tokens, start, taps, *, tap_slice=None):
     x = engine.embed(tokens)
     pos = torch.arange(start, start + n, device=x.device)
     cos, sin = engine._make_rope(pos[None])
-    blocks = _sdpa_blocks(start, start + n, x.device)
+    h = _input_norm(x, engine.layers[0].input_layernorm)
     for i, (layer, bank) in enumerate(zip(engine.layers, banks, strict=True)):
-        h = rms_norm_fp32(x, layer.input_layernorm, 1e-5)
-        y = _attend(layer, bank, h, start, cos, sin, blocks)
-        x = x + rms_norm_fp32(y, layer.post_attention_layernorm, 1e-8)
-        del h, y
-        h = rms_norm_fp32(x, layer.pre_feedforward_layernorm, 1e-5)
-        gate, up = _project(layer.gate_up_proj, h).chunk(2, dim=-1)
-        gate = gate.float()
-        act = ((gate * torch.sigmoid(gate)) * up.float()).bfloat16()
-        del h, gate, up
+        y = _attend(layer, bank, h, start, cos, sin)
+        x, h = _residual_norm(x, y, layer.post_attention_layernorm, layer.pre_feedforward_layernorm, h)
+        del y
+        act = _swiglu(_project(layer.gate_up_proj, h))
         y = _project(layer.down_proj, act)
         del act
-        x = x + rms_norm_fp32(y, layer.post_feedforward_layernorm, 1e-8)
+        pre = engine.layers[i + 1].input_layernorm if i + 1 < len(engine.layers) else None
+        x, h = _residual_norm(x, y, layer.post_feedforward_layernorm, pre, h)
         del y
         if i in taps:
             taps[i].copy_(x[0, -1 if tap_slice is None else tap_slice])

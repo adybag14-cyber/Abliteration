@@ -1,0 +1,329 @@
+{
+  "greedy_v6_ref": {},
+  "runs": {
+    "greedy_t0": {
+      "terminal_12": {
+        "count": 12,
+        "passed": 11,
+        "score_pct": 91.67,
+        "clean_eom_pct": 100.0,
+        "weighted_tok_s": 347.87,
+        "mean_tok_s": 428.86,
+        "peak_tok_s": 568.4,
+        "mean_emitted": 7.416,
+        "per_task": [
+          {
+            "id": "term_01_log_500",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 427.6
+          },
+          {
+            "id": "term_02_jsonl_repair",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 558.2
+          },
+          {
+            "id": "term_03_fix_buggy_lib",
+            "passed": false,
+            "clean_eom": true,
+            "tok_per_s": 216.1
+          },
+          {
+            "id": "term_04_sqlite_csv",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 481.8
+          },
+          {
+            "id": "term_05_dedup_sha256",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 365.4
+          },
+          {
+            "id": "term_06_csv_iso_sort",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 508.8
+          },
+          {
+            "id": "term_07_topo_build",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 390.0
+          },
+          {
+            "id": "term_08_env_redact",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 439.5
+          },
+          {
+            "id": "term_09_deep_merge",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 568.4
+          },
+          {
+            "id": "term_10_prom_parse",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 377.4
+          },
+          {
+            "id": "term_11_diff_stat",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 473.3
+          },
+          {
+            "id": "term_12_interval_merge",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 339.8
+          }
+        ]
+      }
+    },
+    "temp1_full": {
+      "terminal_12": {
+        "count": 12,
+        "passed": 11,
+        "score_pct": 91.67,
+        "clean_eom_pct": 91.67,
+        "weighted_tok_s": 367.32,
+        "mean_tok_s": 398.95,
+        "peak_tok_s": 515.1,
+        "mean_emitted": 7.802,
+        "per_task": [
+          {
+            "id": "term_01_log_500",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 388.2
+          },
+          {
+            "id": "term_02_jsonl_repair",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 409.9
+          },
+          {
+            "id": "term_03_fix_buggy_lib",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 294.1
+          },
+          {
+            "id": "term_04_sqlite_csv",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 447.5
+          },
+          {
+            "id": "term_05_dedup_sha256",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 378.2
+          },
+          {
+            "id": "term_06_csv_iso_sort",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 515.1
+          },
+          {
+            "id": "term_07_topo_build",
+            "passed": false,
+            "clean_eom": false,
+            "tok_per_s": 344.0
+          },
+          {
+            "id": "term_08_env_redact",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 377.2
+          },
+          {
+            "id": "term_09_deep_merge",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 500.9
+          },
+          {
+            "id": "term_10_prom_parse",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 338.2
+          },
+          {
+            "id": "term_11_diff_stat",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 512.0
+          },
+          {
+            "id": "term_12_interval_merge",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 282.1
+          }
+        ]
+      },
+      "coding": {
+        "count": 12,
+        "passed": 11,
+        "score_pct": 91.67,
+        "clean_eom_pct": 100.0,
+        "weighted_tok_s": 379.75,
+        "mean_tok_s": 432.93,
+        "peak_tok_s": 619.1,
+        "mean_emitted": 8.06,
+        "total_decode_tokens": 3248
+      },
+      "osworld": {
+        "count": 24,
+        "passed": 20,
+        "score_pct": 83.33,
+        "clean_eom_pct": 100.0,
+        "weighted_tok_s": 345.92,
+        "mean_tok_s": 381.19,
+        "peak_tok_s": 622.3,
+        "mean_emitted": 7.395,
+        "total_decode_tokens": 7794
+      },
+      "gpqa": {
+        "count": 100,
+        "passed": 63,
+        "score_pct": 63.0,
+        "clean_eom_pct": 73.0,
+        "weighted_tok_s": 230.62,
+        "mean_tok_s": 249.14,
+        "peak_tok_s": 426.9,
+        "mean_emitted": 5.31,
+        "total_decode_tokens": 60650
+      }
+    },
+    "temp1_topp95_topk64": {
+      "terminal_12": {
+        "count": 12,
+        "passed": 12,
+        "score_pct": 100.0,
+        "clean_eom_pct": 100.0,
+        "weighted_tok_s": 342.27,
+        "mean_tok_s": 363.93,
+        "peak_tok_s": 489.2,
+        "mean_emitted": 7.733,
+        "per_task": [
+          {
+            "id": "term_01_log_500",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 381.1
+          },
+          {
+            "id": "term_02_jsonl_repair",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 446.0
+          },
+          {
+            "id": "term_03_fix_buggy_lib",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 290.9
+          },
+          {
+            "id": "term_04_sqlite_csv",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 384.2
+          },
+          {
+            "id": "term_05_dedup_sha256",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 256.0
+          },
+          {
+            "id": "term_06_csv_iso_sort",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 387.1
+          },
+          {
+            "id": "term_07_topo_build",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 376.4
+          },
+          {
+            "id": "term_08_env_redact",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 314.1
+          },
+          {
+            "id": "term_09_deep_merge",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 489.2
+          },
+          {
+            "id": "term_10_prom_parse",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 437.0
+          },
+          {
+            "id": "term_11_diff_stat",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 359.5
+          },
+          {
+            "id": "term_12_interval_merge",
+            "passed": true,
+            "clean_eom": true,
+            "tok_per_s": 245.6
+          }
+        ]
+      },
+      "coding": {
+        "count": 12,
+        "passed": 11,
+        "score_pct": 91.67,
+        "clean_eom_pct": 100.0,
+        "weighted_tok_s": 371.99,
+        "mean_tok_s": 411.03,
+        "peak_tok_s": 609.0,
+        "mean_emitted": 8.426,
+        "total_decode_tokens": 3286
+      },
+      "osworld": {
+        "count": 24,
+        "passed": 19,
+        "score_pct": 79.17,
+        "clean_eom_pct": 100.0,
+        "weighted_tok_s": 362.15,
+        "mean_tok_s": 372.37,
+        "peak_tok_s": 482.7,
+        "mean_emitted": 8.253,
+        "total_decode_tokens": 6941
+      },
+      "gpqa": {
+        "count": 100,
+        "passed": 62,
+        "score_pct": 62.0,
+        "clean_eom_pct": 73.0,
+        "weighted_tok_s": 234.89,
+        "mean_tok_s": 257.18,
+        "peak_tok_s": 440.0,
+        "mean_emitted": 5.472,
+        "total_decode_tokens": 60560
+      }
+    }
+  }
+}

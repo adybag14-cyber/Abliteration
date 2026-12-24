@@ -1,0 +1,21 @@
+{
+  "cold_13k_tokens": 13511,
+  "cold_13k_total_ms": 2508.63,
+  "cold_13k_tok_s": 5385.8,
+  "chunk_0_1024_ms": 177.49,
+  "chunk_2048_3072_ms": 192.16,
+  "chunk_12288_13312_ms": 214.85,
+  "dir_c_static_lcp_ttft_ms": 329.82,
+  "dir_c_cold_ttft_ms": 2537.28,
+  "dir_c_speedup_x": 7.69,
+  "dir_c_exact": true,
+  "dir_a_return_ttft_ms": 77.43,
+  "dir_a_return_speedup_x": 32.71,
+  "dir_a_return_exact": true,
+  "suffix_64_live_ttft_ms": 50.74,
+  "snapshot_first_alloc_ms": 43.26,
+  "snapshot_recycled_pool_ms": 8.31,
+  "long_175k_ttft_s": 67.76,
+  "long_175k_tok_s": 2582.0,
+  "long_175k_needle_pass": true
+}
