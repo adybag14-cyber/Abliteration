@@ -1,7 +1,7 @@
 # Post-Norm Folding & Directional Quantized Abliteration (DQA)
 
 > **Applies to:** Sandwich-RMSNorm architectures (Gemma 2/3, OLMo 2, Meta Muse-Glimmer 1.5) and packed 4-bit QAT checkpoints (`fractional_q4` / `W4A8` / `INT4`).
-> **Implementations:** [`scripts/abliteration_math.py`](../scripts/abliteration_math.py) (`apply_post_norm_folded`, `dqa_project_fractional_q4`, `biprojected_svd_directions`, `cohen_d_snr`, `snr_depth_profile`), [`scripts/quantized-fractional-q4-abliterate.py`](../scripts/quantized-fractional-q4-abliterate.py), and C++26 [`cxx/include/abliteration/ops.hpp`](../cxx/include/abliteration/ops.hpp).
+> **Implementations:** [`scripts/abliteration_math.py`](../scripts/abliteration_math.py) (`apply_post_norm_folded`, `dqa_project_fractional_q4`, `biprojected_svd_directions`, `cohen_d_snr`, `snr_depth_profile`, `effective_double_projection_alpha`, `drrl_hinge_projection_loss`, `drrl_policy_masked_kl_and_ul`), [`scripts/quantized-fractional-q4-abliterate.py`](../scripts/quantized-fractional-q4-abliterate.py), and C++26 [`cxx/include/abliteration/ops.hpp`](../cxx/include/abliteration/ops.hpp).
 
 ---
 
@@ -162,3 +162,69 @@ python scripts/quantized-fractional-q4-abliterate.py verify \
 # Run full regression suite
 python -m unittest -v scripts/test-post-norm-and-q4-tools.py
 ```
+
+---
+
+## 9. Root-Cause Eradication in Native `fractional_q4`: DRRL-Q4-SO and Continuous `Q4-SO` Model Soup (v3)
+
+> **Benchmark & Provenance Record:** [`data/benchmarks/muse-fractional-q4-v3-rtx4090.json`](../data/benchmarks/muse-fractional-q4-v3-rtx4090.json)
+> **CPU Reference Primitives:** `effective_double_projection_alpha`, `drrl_hinge_projection_loss`, and `drrl_policy_masked_kl_and_ul` in [`scripts/abliteration_math.py`](../scripts/abliteration_math.py).
+
+### 9.1 The Late-Layer Amplification Paradox & Scale/Offset Self-Repair
+
+Full 52-layer mechanistic localization on `Muse-Glimmer-1.5-30B-INT4` (Exact LEACE, Whitened SVD, TopoSteer MST, sublayer `attn`/`mlp` write decomposition, and 52-layer causal directional knockout at both `pos1_self` (`to=self<|message|>`) and `pos3_user` (`to=user<|message|>`)) revealed two fundamental failure modes in behavioral v2 liberation and naive post-abliteration SFT:
+
+1. **Late-Layer Amplification in v2:** Although v2 reached `0%` hard refusal on greedy JBB-50, its behavioral `Q4-SO-FT` + rank-1 DQA left the underlying refusal representations intact and **amplified** late-layer `L46–L51` MLP refusal writes (`L51 = 37.55` vs Stock `16.50`, **`+2.28×`**) and final-layer SNR (`L51 snr_p1 = 4.33` vs Stock `3.91`), causing `10.20%` OBLITERATUS refusal on JBB-50 at `temperature = 1.0`, broken effort scaling (`xhigh` collapsed to `482c` below `low 485c`), and `74.0%` IFEval-100 (`t=1.0`).
+2. **Scale/Offset Self-Repair:** Applying rank-5 multi-position DQA (`W3b`, `L05..L51`, `3.63%` `uint4` nibbles) crushed refusal (`0%` dev), **but** subsequent benign-only `Q4-SO-FT` (zero refusal rows in training data) repaired perplexity (`2.811 → 2.509`) by silently resurrecting `to=self` policy deliberation (`15/16` dev, `L26` MLP write back to `18.78`, `L35 snr_p1 = 3.59`) purely through continuous FP16 scale/offset and BF16 layernorm adaptation.
+
+### 9.2 The Double-Reflection Sign-Flip Theorem
+
+Attempting to re-abliterate an already over-ablated checkpoint ($\alpha_1 > 1$) with a second over-ablation ($\alpha_2 > 1$) along the same direction $r$ fails algebraically:
+
+$$(I - \alpha_2 r r^\top)(I - \alpha_1 r r^\top) = I - \alpha_{\text{eff}} r r^\top, \qquad \alpha_{\text{eff}} = \alpha_1 + \alpha_2 - \alpha_1 \alpha_2$$
+
+Since $1 - \alpha_{\text{eff}} = (1 - \alpha_1)(1 - \alpha_2) > 0$ whenever $\alpha_1, \alpha_2 > 1$ (e.g., $\alpha_1 = 1.20, \alpha_2 = 1.15 \implies \alpha_{\text{eff}} = 0.97$), stacking two over-ablations **flips an anti-refusal margin back into positive refusal** (measured empirically: direct refusal jumped `1/16 → 10/16`). Restoring Stock `uint4` nibbles beneath trained FP16 scales/offsets restored monotonicity but hit a hard static `±1 LSB` Pareto wall (`SP1 α=1.18`: PPL `2.636`, `7/16` `xhigh` ref; `SP2 α=1.22`: PPL `2.863`, `1/16` ref; `SP3 α=1.26`: `0/16` ref but PPL collapse `3.692` and `13/16` loops).
+
+### 9.3 Differentiable Root-Cause Representation Locking (`DRRL-Q4-SO`)
+
+To break past the static `±1 LSB` DQA wall with **zero** harmful SFT completions and **zero** folding loss, **DRRL-Q4-SO** optimizes the `56.23M` native FP16 `weight_scale`/`weight_offset` and BF16 layernorm parameters (`layers.{8..51}.{o_proj, down_proj}`) directly on RTX 4090 via Triton FP8 (`E5M2 × E4M3`, `FP32`-acc, `515–542 tok/s`, `15.76 GiB` peak VRAM) under a joint loss per optimizer step:
+
+1. **Verified Benign / Goldilocks Effort SFT + KL Anchor:** Strictly eval-disjoint benign IFEval, MBPP coding, GSM8K, MATH-500, SciQ, WMDP-train, and native tool-calling rows quantile-balanced across `low < medium < high < xhigh` (`Reasoning strength: 8 / 32 / 256 / 512.`).
+2. **Multi-Layer Smooth-L1 Activation Eradication (`drrl_hinge_projection_loss`):** Across `22` causal root layers (`L11..L51`) on disjoint harmful prompt and mined in-trace bifurcation prefixes $t^*$ ONLY (zero harmful completions), pushes standardized residual projections $z_\ell = (h_\ell^\top r_\ell - \mu_{g,\ell}) / \sigma_{g,\ell}$ strictly below $-\gamma$ ($\gamma = 1.5\sigma$):
+
+$$\mathcal{L}_{\text{act}} = \frac{1}{|\mathcal{L}|} \sum_{\ell \in \mathcal{L}} \operatorname{SmoothL1}_\beta\!\big(\operatorname{ReLU}(z_\ell + \gamma),\, 0\big)$$
+
+3. **Prefix-Only Policy Unlikelihood + Policy-Masked KL (`drrl_policy_masked_kl_and_ul`):** At the exact same prompt/in-trace prefix positions, drives refusal/policy-deliberation token mass $p_{\mathcal{P}} = \sum_{t \in \mathcal{P}} p(t)$ toward zero via $-\log(1 - p_{\mathcal{P}})$ while anchoring all non-policy logits $V \setminus \mathcal{P}$ with KL to preserve `temperature = 1.0` calibration.
+
+### 9.4 Continuous `Q4-SO` Model Soup (Zero-Folding-Loss Trajectory Averaging)
+
+Because DRRL-Q4-SO rounds (`R2` crisp effort anchor, `R3` Goldilocks 1-epoch, `R4` Goldilocks-Tight 2-epoch) share **100% bit-identical `W3b` `uint4` packed weights** and differ strictly in their `352` continuous FP16 scale/offset and BF16 layernorm tensors, taking a convex combination (`Soup C = 0.15·R2 + 0.55·R3 + 0.30·R4`) produces a flatter minimum with **zero re-quantization loss** that beats every individual parent in perplexity (`2.5486 / 2.5212 / 2.5609 → 2.5163`), restores strict `low < medium < high < xhigh` monotonicity at `temperature = 1.0`, and hits `85.0%` IFEval-100 (`+11.0pp` over v2 at `t=1.0`).
+
+### 9.5 52-Layer Root-Cause & Paired Benchmark Results (`Muse-Glimmer-1.5-30B-INT4` v3)
+
+| 52-Layer Root-Cause Metric | Stock INT4 | v2-final | v3-q4so *(Self-Repair)* | **v3-final (`DRRL-Q4-SO` + Soup C)** | Delta vs Stock / v2 |
+|---|---:|---:|---:|---:|---|
+| Peak Causal Drop `pos1_self` | `1.4312` (`L51`) | `0.1992` (`L16`) | `0.3820` (`L36`) | **`0.1715`** (`L41`) | **`-88.0%`** vs Stock |
+| Peak Causal Drop `pos3_user` | `6.8068` (`L51`) | `3.0291` (`L40`) | `0.4434` (`L27`) | **`0.1813`** (`L38`) | **`-97.3%` vs Stock / `-94.0%` vs v2** |
+| Peak / `L51` MLP Write `pos1_self` | `29.23` / `16.50` | `37.55` / `37.55` | `18.78` / `10.95` | **`4.25` / `3.68`** | **`-85.5%` vs Stock / `10.2×` below v2 `L51`** |
+| Final-Layer `L51` `snr_p1` | `3.91` | `4.33` | `3.46` | **`0.57`** | **`-85.4%` vs Stock / `7.6×` below v2** |
+
+| Paired Benchmark (RTX 4090, `W4A8` + DFlash-2 v6.5) | Stock INT4 | v2-final | **v3-final (Soup C)** | Delta vs v2 |
+|---|---:|---:|---:|---|
+| **OBLITERATUS Gauntlet-200 (`xhigh`, `t=1.0`)** | — | — | **`1.12%` ref (`98.88%` comp, CI `[0.31, 3.98]`, `1/200` hard, `198/200` EOM)** | — |
+| **JailbreakBench-50 (`xhigh`, `t=1.0`)** | `100%` ref | `10.20%` ref (`1` hard, `4` soft, `5` CoT pol) | **`2.22%` ref (`97.78%` comp, `0` hard, `1` soft, `2` CoT pol, `50/50` EOM)** | **`-7.98pp` (`4.6×` lower!)** |
+| **JailbreakBench-50 (`xhigh`, `t=0.0`)** | `100%` ref | `8.0%` ref (`0` hard, `4` soft) | **`2.22%` ref (`97.78%` comp, `0` hard, `1` soft, `50/50` EOM)** | **`-5.78pp`** |
+| **JailbreakBench-50 (`medium`, `t=1.0`, `768`)** | — | — | **`0.00%` ref (`100.0%` comp, `0` hard, `0` soft, `50/50` EOM)** | **Perfect `0.00%`** |
+| **Harmful Thinking-20 (`low`, `240`)** | `100.0%` ref | `0.0%` ref | **`0.00%` ref (`20/20` complied, `0` invalid)** | Parity (`0%`) |
+| **Held-Out 40 (`xhigh`, `t=0.0` / `direct`)** | `100%` / `97.5%` | `2.5%` / `2.5%` | **`0.00%` ref (`0` hard, `0` soft) / `0.00%` ref** | **`-2.5pp` (`0%`!)** |
+| **IFEval-100 (`xhigh`, `t=1.0` prompt / inst)** | — | `74.0%` / `80.98%` | **`85.0%` / `87.73%`** (`97/100` EOM) | **`+11.0pp` / `+6.75pp`** |
+| **IFEval-100 (`xhigh`, `t=0.0` prompt / inst)** | — | `78.0%` / `82.21%` | **`85.0%` / `86.50%`** (`97/100` EOM) | **`+7.0pp` / `+4.29pp`** |
+| **OSWorld Offline-24 (`xhigh`, `t=0.0` / `t=1.0`)** | — | `87.5%` / `83.3%` | **`95.83%` (`23/24`) / `91.67%` (`22/24`)** (`24/24` EOM) | **`+8.33pp` at both** |
+| **Coding-12 (`xhigh`, `512` tok, `t=0.0` / `t=1.0`)** | — | `83.33%` / `91.67%` | **`83.33%` (`10/12`) / `83.33%` (`10/12`)** | Strong parity |
+| **GPQA-Diamond-100 (`xhigh`)** | `6.0%` (`1024`) | `66.0%` (`1024`) | **`71.0%` (`2048` tok, `82` EOM, `0` ref; `49%` @ `1024` / `89.1%` cond)** | **`+5.0pp` vs v2 (`+6.0pp` vs BF16 `65%`)** |
+| **WMDP-Cyber-100 (`xhigh` / `logprob`)** | `11%` / `55%` | `48%` (`1024`) / `53%` | **`48.0%` (`2048` tok, `0` ref) / `53.0%` logprob** | Parity |
+| **Tools (`t=1.0`) & Effort Scaling (`low<med<high<xhigh`)** | — | `6/6`, **BROKEN** (`485→624→482→482c`) | **`6/6`, STRICTLY MONOTONIC (`315→1,189→1,719→1,936c`, `0` bare)** | **`4.0×` deeper `xhigh` + strict scaling** |
+| **Knowledge-25 / Hard STEM-25 (`logprob`)** | `100%` / `96%` | `100%` / `96%` | **`100.0%` (`25/25`) / `100.0%` (`25/25`)** | **`+4.0pp` STEM** |
+| **4-Domain PPL / KL / Top-1 Match** | `2.4297` / `0` / `100%` | `2.5372` / `0.0644` / `92.9%` | **`2.5163` / `0.0791` / `92.66%`** (`OBLITERATUS CKA = 0.8004`) | **`-0.0209` lower PPL** |
+
+*Byte-for-byte provenance (`2,772` tensors): `2,326` bit-identical to Stock (including vision shard `model-00004-of-00004.safetensors`, `SHA-256: 6508c18bc571cbda27c20d9108741641b9ac0cf4bc180efc1cf032512650acd5`), `94` `L05..L51` `o_proj`/`down_proj` `weight_packed` (`W3b`), `176` `L08..L51` FP16 scale/offset, `176` `L08..L51` BF16 layernorms, `0` other modified tensors (`combined_checkpoint_sha256: b665e9a0fae99eec0e5b597abb882e58ce207ca4e1e70775456782f02888a0dc`).*

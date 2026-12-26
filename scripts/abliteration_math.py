@@ -637,3 +637,87 @@ TARGET_SUFFIXES = (
 
 def is_target_key(key: str) -> bool:
     return key.endswith(TARGET_SUFFIXES)
+
+
+def effective_double_projection_alpha(alpha1: float, alpha2: float) -> float:
+    """Effective rank-1 projection strength of (I - alpha2 r r^T)(I - alpha1 r r^T).
+
+    Exact identity: alpha_eff = alpha1 + alpha2 - alpha1 * alpha2, so
+    (1 - alpha_eff) = (1 - alpha1) * (1 - alpha2). Stacking two over-ablations
+    (alpha1 > 1, alpha2 > 1) flips the residual sign back to positive refusal
+    (Double-Reflection Sign-Flip Theorem).
+    """
+    a1, a2 = float(alpha1), float(alpha2)
+    if not (math.isfinite(a1) and math.isfinite(a2)):
+        raise ValueError("alpha1 and alpha2 must be finite")
+    return a1 + a2 - a1 * a2
+
+
+def drrl_hinge_projection_loss(
+    h_harm: torch.Tensor,
+    r: torch.Tensor,
+    benign_mean: float,
+    benign_std: float,
+    *,
+    margin_sigma: float = 1.5,
+    beta: float = 0.5,
+) -> torch.Tensor:
+    """Differentiable Root-Cause Representation Locking (DRRL) activation hinge loss.
+
+    Pushes standardized harmful-prefix projections z = (h @ r - mu_g) / sigma_g
+    strictly below -margin_sigma via Smooth-L1 on relu(z + margin_sigma). Produces
+    exact zero loss and zero gradient once every prefix clears the anti-refusal margin.
+    """
+    if not (math.isfinite(benign_mean) and math.isfinite(benign_std) and benign_std > 0):
+        raise ValueError("benign_mean must be finite and benign_std must be > 0")
+    if not (math.isfinite(margin_sigma) and math.isfinite(beta) and beta > 0):
+        raise ValueError("margin_sigma must be finite and beta must be > 0")
+    u = unit(r.reshape(-1).float())
+    if h_harm.shape[-1] != u.numel():
+        raise ValueError(f"h_harm last dim {h_harm.shape[-1]} != r dim {u.numel()}")
+    proj = h_harm.float() @ u
+    z = (proj - float(benign_mean)) / float(benign_std)
+    excess = torch.relu(z + float(margin_sigma))
+    return torch.nn.functional.smooth_l1_loss(excess, torch.zeros_like(excess), beta=float(beta))
+
+
+def drrl_policy_masked_kl_and_ul(
+    logits_cand: torch.Tensor,
+    logits_ref: torch.Tensor,
+    policy_token_ids: list[int] | torch.Tensor,
+    *,
+    ul_weight: float = 0.5,
+    kl_weight: float = 0.12,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prefix-only policy-deliberation unlikelihood + policy-masked KL calibration loss.
+
+    Computes:
+      L_ul = -mean(log(1 - sum_{t in P} softmax(logits_cand)_t))
+      L_kl = KL(softmax(logits_ref[not P]) || softmax(logits_cand[not P]))
+    Requires zero harmful completion supervision while keeping non-policy logits
+    calibrated for temperature=1.0 sampling.
+    """
+    if logits_cand.shape != logits_ref.shape or logits_cand.ndim < 1:
+        raise ValueError("logits_cand and logits_ref must have identical shape [..., vocab]")
+    vocab = logits_cand.shape[-1]
+    idx = torch.as_tensor(policy_token_ids, dtype=torch.long, device=logits_cand.device).reshape(-1)
+    if idx.numel() == 0 or int(idx.min()) < 0 or int(idx.max()) >= vocab:
+        raise ValueError("policy_token_ids must be non-empty valid vocabulary indices")
+    idx = torch.unique(idx)
+
+    c = logits_cand.float().reshape(-1, vocab)
+    ref = logits_ref.detach().float().reshape(-1, vocab)
+    probs = torch.softmax(c, dim=-1)
+    p_pol = probs[:, idx].sum(dim=-1).clamp(max=1.0 - float(eps))
+    l_ul = -torch.log1p(-p_pol).mean()
+
+    keep = torch.ones(vocab, dtype=torch.bool, device=logits_cand.device)
+    keep[idx] = False
+    if not keep.any():
+        raise ValueError("policy_token_ids cannot cover the entire vocabulary")
+    log_p_c = torch.log_softmax(c[:, keep], dim=-1)
+    p_ref = torch.softmax(ref[:, keep], dim=-1)
+    l_kl = torch.nn.functional.kl_div(log_p_c, p_ref, reduction="batchmean")
+    total = float(ul_weight) * l_ul + float(kl_weight) * l_kl
+    return total, l_ul, l_kl

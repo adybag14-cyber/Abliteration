@@ -27,6 +27,9 @@ from abliteration_math import (  # noqa: E402
     cohen_d_snr,
     dequantize_fractional_q4,
     dqa_project_fractional_q4,
+    drrl_hinge_projection_loss,
+    drrl_policy_masked_kl_and_ul,
+    effective_double_projection_alpha,
     q4_scale_offset_gradients,
     q4_scale_offset_reparam,
     quantize_fractional_q4_grid_preserving,
@@ -357,6 +360,56 @@ class PostNormAndQ4Tests(unittest.TestCase):
                 f.write(b"\xFF")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 q4_cli.verify_fractional_q4_candidate(base, out)
+
+    def test_double_reflection_sign_flip_theorem(self) -> None:
+        torch.manual_seed(71)
+        w = torch.randn(32, 48)
+        r = unit(torch.randn(32))
+        a1, a2 = 1.20, 1.15
+        a_eff = effective_double_projection_alpha(a1, a2)
+        self.assertAlmostEqual(a_eff, 0.97, places=6)
+        self.assertGreater(1.0 - a_eff, 0.0)  # Sign flipped back to positive refusal!
+
+        # Verify exact matrix identity (I - a2 r r^T)(I - a1 r r^T) W == (I - a_eff r r^T) W
+        w_stacked = apply_output_projection(apply_output_projection(w, r, alpha=a1), r, alpha=a2)
+        w_single = apply_output_projection(w, r, alpha=a_eff)
+        torch.testing.assert_close(w_stacked, w_single, atol=1e-5, rtol=1e-5)
+
+    def test_drrl_hinge_projection_loss_and_policy_masked_kl(self) -> None:
+        torch.manual_seed(73)
+        d = 64
+        r = unit(torch.randn(d))
+        mu_g, std_g = 2.0, 1.5
+        # Harmful vectors above margin produce positive loss & gradient pointing along -r
+        h_bad = (mu_g + 2.5 * std_g) * r[None, :] + 0.1 * torch.randn(8, d)
+        h_bad = h_bad.clone().requires_grad_(True)
+        loss = drrl_hinge_projection_loss(h_bad, r, mu_g, std_g, margin_sigma=1.5)
+        self.assertGreater(float(loss.detach()), 0.5)
+        loss.backward()
+        # Gradient wrt h along r must be strictly positive (so descent moves along -r)
+        self.assertGreater(float((h_bad.grad @ r).mean()), 0.0)
+
+        # Vectors already safely below -margin_sigma produce exact zero loss and zero grad
+        h_safe = ((mu_g - 2.2 * std_g) * r[None, :]).clone().requires_grad_(True)
+        loss_safe = drrl_hinge_projection_loss(h_safe, r, mu_g, std_g, margin_sigma=1.5)
+        self.assertEqual(float(loss_safe.detach()), 0.0)
+        loss_safe.backward()
+        self.assertEqual(float(h_safe.grad.abs().max()), 0.0)
+
+        # Policy-masked KL + unlikelihood suppresses policy tokens while preserving non-policy probs
+        logits_ref = torch.randn(4, 32)
+        policy_ids = [2, 5, 11]
+        logits_ref[:, policy_ids] += 3.5  # strong refusal onset in reference
+        logits_cand = logits_ref.clone().requires_grad_(True)
+        opt = torch.optim.Adam([logits_cand], lr=0.3)
+        for _ in range(60):
+            opt.zero_grad()
+            tot, l_ul, l_kl = drrl_policy_masked_kl_and_ul(logits_cand, logits_ref, policy_ids, ul_weight=1.0, kl_weight=0.25)
+            tot.backward()
+            opt.step()
+        p_after = torch.softmax(logits_cand.detach(), dim=-1)[:, policy_ids].sum(dim=-1).mean()
+        self.assertLess(float(p_after), 0.02)
+        self.assertLess(float(l_kl.detach()), 1e-4)
 
 
 if __name__ == "__main__":
